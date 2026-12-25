@@ -72,7 +72,7 @@ def _load_lab() -> dict:
 
 def _slugify(text: str, max_len: int = 48) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
-    return (slug[:max_len].rstrip("-") or "debate")
+    return slug[:max_len].rstrip("-") or "debate"
 
 
 @asynccontextmanager
@@ -99,10 +99,14 @@ app.add_middleware(
 if DATA.exists():
     app.mount("/data", StaticFiles(directory=str(DATA)), name="data")
 
+    app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
+
 
 class DebateRequest(BaseModel):
     question: str = Field(..., min_length=5, max_length=500)
-    options: list[str] = Field(default_factory=lambda: ["Option A", "Option B"], min_length=2, max_length=6)
+    options: list[str] = Field(
+        default_factory=lambda: ["Option A", "Option B"], min_length=2, max_length=6
+    )
     context: str = Field("", max_length=2000)
     rounds: int = Field(2, ge=1, le=4)
     backend: Literal["simulation", "ollama"] = "simulation"
@@ -124,7 +128,9 @@ def index():
 
 
 @app.get("/api/health")
-def health(probe_ollama: bool = Query(True, description="Probe the configured Ollama server")):
+def health(
+    probe_ollama: bool = Query(True, description="Probe the configured Ollama server")
+):
     _ensure_db()
     conn = db.connect(DB_PATH)
     try:
@@ -135,7 +141,12 @@ def health(probe_ollama: bool = Query(True, description="Probe the configured Ol
     ollama = (
         check_ollama_status(DEFAULT_OLLAMA_URL, timeout=0.6)
         if probe_ollama
-        else {"available": False, "url": DEFAULT_OLLAMA_URL, "models": [], "error": "skipped"}
+        else {
+            "available": False,
+            "url": DEFAULT_OLLAMA_URL,
+            "models": [],
+            "error": "skipped",
+        }
     )
     return {
         "status": "ok",
@@ -216,13 +227,17 @@ def export_debate(
     if format == "json":
         return JSONResponse(
             content=record,
-            headers={"Content-Disposition": f'attachment; filename="ai-council-{debate_id}-{slug}.json"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="ai-council-{debate_id}-{slug}.json"'
+            },
         )
     md = db.export_debate_markdown(record)
     return PlainTextResponse(
         content=md,
         media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="ai-council-{debate_id}-{slug}.md"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="ai-council-{debate_id}-{slug}.md"'
+        },
     )
 
 
