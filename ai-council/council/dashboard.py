@@ -51,6 +51,7 @@ CSS = r"""
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; padding: 0; }
 body {
   background: var(--bg);
@@ -236,10 +237,42 @@ body {
 .btn-danger:hover { background: var(--red-bg); }
 .btn-sm { padding: 5px 10px; font-size: 12px; }
 
-/* ---------- Sticky Tabs ---------- */
-nav.tabs {
+/* ---------- Primary Modes & Council Navigation ---------- */
+nav.mode-switch {
   position: sticky;
   top: 0;
+  z-index: 21;
+  background: rgba(255,255,255,0.97);
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(8px);
+}
+nav.mode-switch .inner {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 8px 24px;
+  display: flex;
+  gap: 8px;
+}
+nav.mode-switch button {
+  border: 1px solid var(--line-strong);
+  background: var(--surface-alt);
+  color: var(--ink-soft);
+  padding: 9px 16px;
+  border-radius: 9px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+}
+nav.mode-switch button.active {
+  background: var(--navy);
+  border-color: var(--navy);
+  color: #fff;
+}
+nav.tabs {
+  position: sticky;
+  top: 50px;
   z-index: 20;
   background: rgba(245, 244, 239, 0.94);
   backdrop-filter: blur(8px);
@@ -319,6 +352,27 @@ h4 {
 }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.btn-wide { width: 100%; min-height: 44px; }
+.chat-thread {
+  display: grid;
+  gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+.chat-message {
+  max-width: 92%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.chat-message.user { justify-self: end; background: #EAF2FB; }
+.chat-message p { margin: 3px 0 0; white-space: pre-wrap; }
 
 /* ---------- Overview ---------- */
 .verdict-banner {
@@ -734,18 +788,6 @@ ul.clean-list li { margin-bottom: 7px; }
   gap: 10px;
   border-radius: 0 0 16px 16px;
 }
-.mode-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.mode-card {
-  border: 1.5px solid var(--line-strong);
-  border-radius: 10px;
-  padding: 11px 13px;
-  cursor: pointer;
-  background: var(--surface-alt);
-  transition: all 0.14s ease;
-}
-.mode-card.active { border-color: var(--navy); background: #F0F5FA; }
-.mode-card strong { display: block; color: var(--navy); font-size: 13.5px; }
-.mode-card span { font-size: 12px; color: var(--muted); }
 .modal-close {
   border: 0;
   background: transparent;
@@ -827,7 +869,16 @@ footer {
 }
 @media (max-width: 720px) {
   .turns-grid, .grid2, .kpis { grid-template-columns: 1fr; }
-  .topbar-inner, main, nav.tabs .inner, footer { padding-left: 16px; padding-right: 16px; }
+  .topbar-inner, main, nav.mode-switch .inner, nav.tabs .inner, footer { padding-left: 16px; padding-right: 16px; }
+  nav.mode-switch .inner { display: grid; grid-template-columns: 1fr 1fr; }
+  nav.mode-switch button, nav.tabs button, .btn { min-height: 42px; }
+  nav.tabs .inner { gap: 6px; }
+  main { padding-top: 16px; }
+  .status-actions { width: 100%; }
+  .context-bar, .debate-picker-wrap { min-width: 0; width: 100%; }
+  .debate-picker { min-width: 0; }
+  .chat-message { max-width: 100%; }
+  .toast-stack { left: 12px; right: 12px; bottom: 12px; }
   .toolbar input[type="search"] { margin-left: 0; width: 100%; }
 }
 """
@@ -838,21 +889,35 @@ JS = r"""
   const IS_HTTP = location.protocol === 'http:' || location.protocol === 'https:';
 
   const state = {
+    currentMode: 'council',
+    currentTab: 'overview',
     apiConnected: false,
     health: null,
     debates: [],
-    currentDebate: INIT.demo,
-    currentDebateId: INIT.demo.id || 1,
+    currentDebate: null,
+    currentDebateId: null,
     lab: INIT.lab,
     dbSummary: { counts: INIT.counts, debates: [], evaluations_by_condition: [] },
     agents: INIT.agents,
     agentNames: Object.fromEntries(INIT.agents.map(a => [a.slug, a.name])),
     filters: { round: 'all', agent: 'all', evidence: 'all', query: '' },
     graphEdgeFilter: 'all',
-    graphViewMode: 'interactive',
     selectedNodeId: null,
-    modalMode: 'ollama',
+    modalProvider: 'auto',
     runningDebate: false,
+    liveStatus: null,
+    liveLog: [],
+    liveParticipants: [],
+    builderRunning: false,
+    builderResult: null,
+    builderTask: '',
+    builderBrief: '',
+    builderStack: 'html_css_javascript',
+    builderAgents: INIT.agents.filter(a => a.active !== false && a.slug !== 'jury').map(a => a.slug),
+    builderProvider: 'auto',
+    builderSessionId: null,
+    builderSessions: [],
+    builderFollowup: '',
     runningLab: false,
   };
 
@@ -865,6 +930,21 @@ JS = r"""
 
   const fmtPct = (v) => (Number.isFinite(v) ? (v * 100).toFixed(1) + '%' : '—');
   const fmtNum = (v, d = 2) => (Number.isFinite(v) ? Number(v).toFixed(d) : '—');
+  const providerLabels = {
+    ollama: 'Ollama (local)',
+    openai: 'OpenAI',
+    gemini: 'Google Gemini',
+    anthropic: 'Anthropic Claude',
+    xai: 'xAI Grok',
+  };
+  function providerChoices() {
+    const choices = [];
+    if (state.health?.ollama_available) choices.push('ollama');
+    Object.entries(state.health?.providers || {}).forEach(([name, status]) => {
+      if (status.configured) choices.push(name);
+    });
+    return Array.from(new Set(choices));
+  }
   const shortText = (s, n = 64) => {
     const t = String(s || '');
     return t.length > n ? t.slice(0, n - 1) + '…' : t;
@@ -993,13 +1073,14 @@ JS = r"""
     const pill = document.getElementById('status-pill');
     const txt = document.getElementById('status-text');
     if (state.apiConnected && state.health) {
-      if (state.health.ollama_available) {
+      const connected = providerChoices();
+      if (connected.length) {
         pill.className = 'status-pill live';
-        const m = (state.health.ollama_models || [])[0] || state.health.ollama_default_model;
-        txt.textContent = `Live API · Ollama ready (${m})`;
+        txt.textContent = `AI ready · ${connected.length} provider${connected.length === 1 ? '' : 's'}`;
+        pill.title = connected.map(provider => providerLabels[provider] || provider).join(', ');
       } else {
         pill.className = 'status-pill';
-        txt.textContent = 'Live API · Simulation mode (Ollama offline)';
+        txt.textContent = 'Server ready · connect an AI provider';
       }
     } else {
       pill.className = 'status-pill offline';
@@ -1007,25 +1088,29 @@ JS = r"""
     }
 
     const picker = document.getElementById('debate-picker');
-    const list = state.debates.length ? state.debates : [{
-      id: state.currentDebateId,
-      question: state.currentDebate.question,
-      simulated: state.currentDebate.simulated !== false,
-      model: state.currentDebate.model || null,
-    }];
-    picker.innerHTML = list.map(d => {
-      const tag = d.simulated ? 'SIM' : (d.model || 'LIVE');
-      return `<option value="${esc(d.id)}" ${String(d.id) === String(state.currentDebateId) ? 'selected' : ''}>#${esc(d.id)} [${esc(tag)}] ${esc(shortText(d.question, 74))}</option>`;
-    }).join('');
-
-    const badge = document.getElementById('active-source-badge');
-    const isSim = state.currentDebate.simulated !== false;
-    badge.className = 'badge ' + (isSim ? 'badge-sim' : 'badge-live');
-    badge.textContent = isSim ? 'Simulated Debate' : `Live LLM · ${state.currentDebate.model || 'Ollama'}`;
+    picker.innerHTML = state.debates.length
+      ? state.debates.map(d => {
+          const tag = d.simulated ? 'SIM' : (d.model || 'LIVE');
+          return `<option value="${esc(d.id)}" ${String(d.id) === String(state.currentDebateId) ? 'selected' : ''}>#${esc(d.id)} [${esc(tag)}] ${esc(shortText(d.question, 74))}</option>`;
+        }).join('')
+      : '<option value="">No debates yet</option>';
+    picker.disabled = state.debates.length === 0;
+    document.getElementById('btn-export-top').disabled = !state.currentDebate;
   }
 
   /* ---------- Overview ---------- */
   function renderOverview() {
+    if (!state.currentDebate) {
+      document.getElementById('overview-content').innerHTML = `
+        <div class="card empty-state" style="padding:32px">
+          <h2>No debates yet</h2>
+          <p>Start a new debate and your AI team will compare the options and explain its recommendation.</p>
+          <button class="btn btn-primary" id="btn-start-first-debate">+ New Debate</button>
+        </div>`;
+      document.getElementById('btn-start-first-debate').addEventListener('click', openModal);
+      return;
+    }
+
     const d = state.currentDebate;
     const j = d.jury || {};
     const stats = debateStats(d);
@@ -1043,13 +1128,13 @@ JS = r"""
 
     const isSim = d.simulated !== false;
     const noticeHtml = isSim
-      ? `<div class="callout"><b>Simulated prototype notice.</b> No live language model was called for this debate or for the Evaluation Lab figures. The database schema, statistical tests, interactive charts, and API routes are real working code. Connect Ollama to run live debates on any custom question.</div>`
-      : `<div class="callout info"><b>Live model debate.</b> Generated via Ollama (<code>${esc(d.model || 'local model')}</code>) and persisted in SQLite. Evidence tags remain <code>assumption</code> unless external sources are attached.</div>`;
+      ? `<div class="callout"><b>Simulated result.</b> No live AI provider was called for this debate.</div>`
+      : `<div class="callout info"><b>Live AI debate.</b> Created with ${esc(d.model || 'connected AI providers')} and saved in your debate history. Evidence tags are not independently verified unless a source is attached.</div>`;
 
     document.getElementById('overview-content').innerHTML = `
       <div class="card verdict-banner">
         <div>
-          <div class="eyebrow">Active Decision Question</div>
+          <div class="eyebrow">Your question</div>
           <h2 class="question-text">${esc(d.question)}</h2>
           ${d.context ? `<p class="muted" style="margin:8px 0 0">${esc(d.context)}</p>` : ''}
           <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap">
@@ -1059,7 +1144,7 @@ JS = r"""
           </div>
         </div>
         <div class="verdict-box">
-          <div class="eyebrow" style="color:var(--teal)">Jury Recommendation</div>
+          <div class="eyebrow" style="color:var(--teal)">Council recommendation</div>
           <div class="verdict-title">${esc(j.recommendation || 'Undecided')}</div>
           <p class="muted" style="margin:0; font-size:12.8px">${esc(shortText(j.headline || '', 150))}</p>
         </div>
@@ -1068,23 +1153,23 @@ JS = r"""
       <div class="kpis">
         <div class="kpi">
           <div class="val">${stats.agentCount} + 1</div>
-          <div class="lbl">Specialists + Jury</div>
-          <div class="hint">${stats.rounds} rounds · ${stats.turns} total turns</div>
+          <div class="lbl">AI teammates</div>
+          <div class="hint">${stats.rounds} rounds · ${stats.turns} responses</div>
         </div>
         <div class="kpi">
           <div class="val">${stats.startSup.p}/${stats.agentCount} → ${stats.endSup.p}/${stats.agentCount}</div>
-          <div class="lbl">Consensus Shift</div>
-          <div class="hint">Backing recommended option</div>
+          <div class="lbl">Team support</div>
+          <div class="hint">For the recommended option</div>
         </div>
         <div class="kpi">
           <div class="val">${stats.claims}</div>
-          <div class="lbl">Structured Claims</div>
-          <div class="hint">${stats.verified} verified · ${stats.assumed} assumed · ${stats.attacks} attacks</div>
+          <div class="lbl">Points and evidence</div>
+          <div class="hint">${stats.verified} verified · ${stats.assumed} assumptions · ${stats.attacks} challenges</div>
         </div>
         <div class="kpi">
           <div class="val">${fmtPct(council.accuracy)}</div>
-          <div class="lbl">Lab Council Accuracy</div>
-          <div class="hint">vs ${fmtPct(single.accuracy)} single (simulated)</div>
+          <div class="lbl">Lab comparison (simulated)</div>
+          <div class="hint">Council ${fmtPct(council.accuracy)} · one AI ${fmtPct(single.accuracy)}</div>
         </div>
       </div>
 
@@ -1092,13 +1177,13 @@ JS = r"""
 
       <div class="grid2">
         <div class="card" style="margin-bottom:0">
-          <h3>Jury Option Scores</h3>
-          <p class="muted" style="margin:4px 0 12px">Evidence-weighted evaluation from the final chairperson report.</p>
+          <h3>How the council rated each option</h3>
+          <p class="muted" style="margin:4px 0 12px">A higher score means the council found stronger support for that option.</p>
           ${scoreRows}
           ${j.dissent ? `<p class="muted" style="margin:14px 0 0; padding-top:12px; border-top:1px solid var(--line)"><b>Minority caveat:</b> ${esc(j.dissent)}</p>` : ''}
         </div>
         <div class="card" style="margin-bottom:0">
-          <h3>Evaluation Lab Snapshot <span class="badge badge-soft" style="margin-left:6px">Simulated</span></h3>
+          <h3>Lab comparison <span class="badge badge-soft" style="margin-left:6px">Simulated</span></h3>
           <p class="muted" style="margin:4px 0 10px">Paired runs across ${esc(state.lab.meta.n_items)} synthetic items × ${esc(state.lab.meta.n_runs_per_item)} runs (ρ = ${fmtNum(state.lab.meta.shared_bias_rho, 2)}).</p>
           <ul class="clean-list" style="font-size:13.4px">
             <li><b>Single AI → Panel:</b> ${fmtPct(single.accuracy)} → ${fmtPct(panel.accuracy)} (shared bias limits blind majority voting).</li>
@@ -1119,6 +1204,10 @@ JS = r"""
 
   /* ---------- Debate Transcript ---------- */
   function renderDebate() {
+    if (!state.currentDebate) {
+      document.getElementById('debate-content').innerHTML = '<div class="empty-state">Start a new debate to see what each AI says.</div>';
+      return;
+    }
     const d = state.currentDebate;
     const { primary } = primaryAndSecondary(d);
     const rounds = d.rounds || [];
@@ -1307,11 +1396,14 @@ JS = r"""
   }
 
   function renderGraph() {
+    if (!state.currentDebate) {
+      document.getElementById('graph-content').innerHTML = '<div class="empty-state">Start a new debate to explore how the ideas connect.</div>';
+      return;
+    }
     const graph = state.currentDebate.graph || { nodes: [], edges: [] };
     const nodes = graph.nodes || [];
     const edges = graph.edges || [];
     const nodeMap = Object.fromEntries(nodes.map(n => [n.id, n]));
-    const isDemoGraph = state.currentDebate.question === INIT.demo.question && INIT.images.argument_graph;
 
     const filterBtns = ['all', 'supports', 'attacks', 'concedes'].map(k =>
       `<button class="filter-pill ${state.graphEdgeFilter === k ? 'active' : ''}" data-ef="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`
@@ -1329,9 +1421,7 @@ JS = r"""
     }
 
     let svgHtml = '';
-    if (state.graphViewMode === 'static' && isDemoGraph) {
-      svgHtml = `<figure><img alt="Static argument graph" src="data:image/png;base64,${INIT.images.argument_graph}"><figcaption>High-DPI matplotlib export of the built-in demo argument graph.</figcaption></figure>`;
-    } else if (!nodes.length) {
+    if (!nodes.length) {
       svgHtml = '<div class="empty-state">No structured claims found for this debate.</div>';
     } else {
       const headers = layout.useCanonical ? `
@@ -1443,11 +1533,6 @@ JS = r"""
     document.getElementById('graph-content').innerHTML = `
       <div class="toolbar">
         <div class="pill-group">${filterBtns}</div>
-        ${isDemoGraph ? `
-          <div class="pill-group" style="margin-left:auto">
-            <button class="filter-pill ${state.graphViewMode === 'interactive' ? 'active' : ''}" data-gvm="interactive">Interactive SVG</button>
-            <button class="filter-pill ${state.graphViewMode === 'static' ? 'active' : ''}" data-gvm="static">Static PNG</button>
-          </div>` : ''}
       </div>
       <div class="graph-shell">
         <div class="graph-canvas">
@@ -1465,9 +1550,6 @@ JS = r"""
     document.querySelectorAll('#graph-content [data-ef]').forEach(btn => {
       btn.addEventListener('click', () => { state.graphEdgeFilter = btn.dataset.ef; renderGraph(); });
     });
-    document.querySelectorAll('#graph-content [data-gvm]').forEach(btn => {
-      btn.addEventListener('click', () => { state.graphViewMode = btn.dataset.gvm; renderGraph(); });
-    });
     document.querySelectorAll('#graph-content .graph-node').forEach(g => {
       g.addEventListener('click', () => {
         const id = g.dataset.nid;
@@ -1481,6 +1563,10 @@ JS = r"""
 
   /* ---------- Interactive Opinion Evolution ---------- */
   function renderOpinion() {
+    if (!state.currentDebate) {
+      document.getElementById('opinion-content').innerHTML = '<div class="empty-state">Start a new debate to see how the AI team’s views change.</div>';
+      return;
+    }
     const op = computeOpinionSeries(state.currentDebate);
     const nR = op.roundLabels.length;
     const palette = {
@@ -1923,17 +2009,25 @@ JS = r"""
       const health = await apiFetch('/api/health');
       state.apiConnected = true;
       state.health = health;
-      const [dbSum, lab] = await Promise.all([
+      const [dbSum, lab, agentData, builderData] = await Promise.all([
         apiFetch('/api/db/summary'),
         apiFetch('/api/lab'),
+        apiFetch('/api/agents'),
+        apiFetch('/api/agent-sessions'),
       ]);
       state.dbSummary = dbSum;
       state.debates = dbSum.debates || [];
       state.lab = lab;
+      state.agents = agentData.agents || state.agents;
+      state.builderSessions = builderData.sessions || [];
+      state.agentNames = Object.fromEntries(state.agents.map(a => [a.slug, a.name]));
       if (state.debates.length) {
         const match = state.debates.find(d => String(d.id) === String(state.currentDebateId)) || state.debates[0];
         state.currentDebateId = match.id;
         state.currentDebate = await apiFetch(`/api/debates/${match.id}`);
+      } else {
+        state.currentDebate = null;
+        state.currentDebateId = null;
       }
     } catch (_) {
       state.apiConnected = false;
@@ -1955,6 +2049,10 @@ JS = r"""
   }
 
   async function exportDebate(fmt) {
+    if (!state.currentDebate) {
+      toast('Start a debate before exporting a report.', 'warn');
+      return;
+    }
     const id = state.currentDebateId;
     if (state.apiConnected && id) {
       window.location.href = `/api/debates/${id}/export?format=${fmt}`;
@@ -1967,7 +2065,7 @@ JS = r"""
     const blob = new Blob([content], { type: fmt === 'json' ? 'application/json' : 'text/markdown' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ai-council-debate-${id || 'demo'}.${fmt === 'json' ? 'json' : 'md'}`;
+    a.download = `ai-council-debate-${id || 'new'}.${fmt === 'json' ? 'json' : 'md'}`;
     a.click();
     toast(`Downloaded ${fmt.toUpperCase()} snapshot`);
   }
@@ -1992,45 +2090,27 @@ JS = r"""
   /* ---------- New Debate Modal ---------- */
   function openModal() {
     document.getElementById('modal-backdrop').classList.add('open');
-    const ollamaOk = state.health && state.health.ollama_available;
-    state.modalMode = ollamaOk ? 'ollama' : 'demo';
+    state.modalProvider = 'auto';
     renderModal();
   }
   function closeModal() {
     document.getElementById('modal-backdrop').classList.remove('open');
   }
   function renderModal() {
-    const ollamaOk = state.health && state.health.ollama_available;
+    const connectedProviders = providerChoices();
+    const providersReady = connectedProviders.length > 0;
     const models = (state.health && state.health.ollama_models) || [];
-    const defaultModel = models[0] || (state.health && state.health.ollama_default_model) || 'qwen2.5:7b-instruct';
-
-    document.getElementById('mode-ollama').classList.toggle('active', state.modalMode === 'ollama');
-    document.getElementById('mode-demo').classList.toggle('active', state.modalMode === 'demo');
+    const defaultModel = models[0] || (state.health && state.health.ollama_default_model) || 'llama3.2:3b';
 
     const body = document.getElementById('modal-fields');
     const submitBtn = document.getElementById('modal-submit');
-    if (state.modalMode === 'demo') {
-      body.innerHTML = `
-        <div class="callout info" style="margin:0">Replays the authored benchmark question through <code>POST /api/debates</code> and persists a new record in SQLite so you can test the full database lifecycle without Ollama.</div>
+    body.innerHTML = `
+        ${providersReady
+          ? `<div class="callout info" style="margin:0">Auto uses every connected provider across the selected agents. Your API keys stay on this computer.</div>`
+          : `<div class="callout" style="margin:0">No AI provider is connected. Add provider keys to the local <code>.env</code> file or start Ollama, restart the server, then reload.</div>`}
         <div class="field">
-          <label>Built-in Demo Question</label>
-          <input type="text" value="${esc(INIT.demo.question)}" readonly style="background:var(--surface-alt)">
-        </div>`;
-      submitBtn.textContent = state.runningDebate ? 'Saving…' : 'Replay & Persist Demo';
-      submitBtn.disabled = !state.apiConnected || state.runningDebate;
-    } else {
-      body.innerHTML = `
-        ${!ollamaOk ? `
-          <div class="callout" style="margin:0">
-            <b>Ollama not detected locally.</b> Start Ollama and pull a model to run live debates:
-            <div class="code-copy-row" style="margin-top:8px">
-              <span>ollama serve &amp;&amp; ollama pull qwen2.5:7b-instruct</span>
-              <button type="button" class="btn btn-sm" id="copy-ollama-cmd">Copy</button>
-            </div>
-          </div>` : `<div class="callout info" style="margin:0">Ollama is live. Select a local model and enter your decision question below.</div>`}
-        <div class="field">
-          <label for="nd-question">Decision Question</label>
-          <input type="text" id="nd-question" placeholder="e.g., Should we migrate our monolith to microservices this year?">
+          <label for="nd-question">What decision do you need help with?</label>
+          <input type="text" id="nd-question" placeholder="Example: Should our team use a hosted platform or build our own?">
         </div>
         <div class="grid2">
           <div class="field">
@@ -2043,63 +2123,154 @@ JS = r"""
           </div>
         </div>
         <div class="field">
-          <label for="nd-context">Context &amp; Constraints (optional)</label>
-          <textarea id="nd-context" placeholder="Team size, budget, timeline, risk tolerance…"></textarea>
+          <label for="nd-context">Useful background <span class="muted">(optional)</span></label>
+          <textarea id="nd-context" placeholder="Budget, timeline, people involved, or important limits…"></textarea>
+        </div>
+        <div class="field">
+          <label>AI teammates</label>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <span class="muted" id="selected-agent-count">6 of 6 agents selected</span>
+            <button type="button" class="btn btn-sm" id="select-all-agents">Select all</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px">
+            ${(state.agents || []).filter(a => a.slug !== 'jury').map(a => `
+              <label style="display:flex;align-items:center;gap:6px">
+                <input type="checkbox" class="nd-agent" value="${esc(a.slug)}" ${a.active !== false ? 'checked' : ''}>
+                ${esc(a.name)}
+              </label>`).join('')}
+          </div>
         </div>
         <div class="grid2">
           <div class="field">
-            <label for="nd-model">Local Model</label>
-            ${models.length
-              ? `<select id="nd-model">${models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}</select>`
-              : `<input type="text" id="nd-model" value="${esc(defaultModel)}">`}
+            <label for="nd-provider">AI providers</label>
+            <select id="nd-provider">
+              <option value="auto" ${state.modalProvider === 'auto' ? 'selected' : ''}>Auto — use all connected AIs</option>
+              ${connectedProviders.map(provider => `<option value="${provider}" ${state.modalProvider === provider ? 'selected' : ''}>${providerLabels[provider] || provider}</option>`).join('')}
+            </select>
           </div>
           <div class="field">
-            <label for="nd-rounds">Debate Rounds</label>
+            <label for="nd-rounds">Debate depth</label>
             <select id="nd-rounds">
-              <option value="1">1 round (faster)</option>
-              <option value="2" selected>2 rounds (full council)</option>
-              <option value="3">3 rounds (deep)</option>
+              <option value="1">Quick · 1 round</option>
+              <option value="2" selected>Balanced · 2 rounds</option>
+              <option value="3">Deep · 3 rounds</option>
             </select>
           </div>
         </div>
-        <div class="field">
-          <label for="nd-url">Ollama URL</label>
-          <input type="text" id="nd-url" value="${esc((state.health && state.health.ollama_url) || 'http://localhost:11434')}">
+        <div class="field" id="nd-ollama-model-field" style="display:${state.modalProvider === 'ollama' ? 'flex' : 'none'}">
+          <label for="nd-model">Local Ollama model</label>
+          ${models.length
+            ? `<select id="nd-model">${models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}</select>`
+            : `<input type="text" id="nd-model" value="${esc(defaultModel)}">`}
+        </div>
+        <div id="live-debate-panel" class="card" style="margin:0;display:${state.runningDebate ? 'block' : 'none'}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+            <strong>Live Council Activity</strong>
+            <span class="badge badge-teal" id="live-debate-progress-label">${state.liveStatus?.progress || 0}%</span>
+          </div>
+          <div style="height:7px;border-radius:999px;background:var(--slate-bg);overflow:hidden;margin:10px 0">
+            <div id="live-debate-progress-bar" style="height:100%;width:${state.liveStatus?.progress || 0}%;background:var(--teal);transition:width .25s"></div>
+          </div>
+          <div id="live-debate-participants" style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0">
+            ${(state.liveParticipants || []).map(name => `<span class="badge badge-soft">${esc(name)}</span>`).join('')}
+          </div>
+          <div id="live-debate-log" style="max-height:180px;overflow:auto;font-size:12.5px;line-height:1.45">
+            ${(state.liveLog || []).map(line => `<div style="padding:5px 0;border-bottom:1px solid var(--line)">${esc(line)}</div>`).join('')}
+          </div>
         </div>`;
       submitBtn.textContent = state.runningDebate ? 'Running council…' : 'Start Live Debate';
-      submitBtn.disabled = !state.apiConnected || state.runningDebate;
-      const copyCmd = document.getElementById('copy-ollama-cmd');
-      if (copyCmd) copyCmd.addEventListener('click', () => {
-        navigator.clipboard?.writeText('ollama serve && ollama pull qwen2.5:7b-instruct');
-        toast('Command copied');
+      submitBtn.disabled = !state.apiConnected || state.runningDebate || !providersReady;
+      const providerSelect = document.getElementById('nd-provider');
+      providerSelect.addEventListener('change', () => {
+        state.modalProvider = providerSelect.value;
+        const ollamaField = document.getElementById('nd-ollama-model-field');
+        if (ollamaField) ollamaField.style.display = state.modalProvider === 'ollama' ? 'flex' : 'none';
       });
-    }
+      const updateSelectedAgentCount = () => {
+        const selected = document.querySelectorAll('.nd-agent:checked').length;
+        const count = document.getElementById('selected-agent-count');
+        if (count) count.textContent = `${selected} of ${(state.agents || []).filter(a => a.slug !== 'jury').length} agents selected`;
+      };
+      document.querySelectorAll('.nd-agent').forEach(box => box.addEventListener('change', updateSelectedAgentCount));
+      const selectAll = document.getElementById('select-all-agents');
+      if (selectAll) selectAll.addEventListener('click', () => {
+        document.querySelectorAll('.nd-agent').forEach(box => { box.checked = true; });
+        updateSelectedAgentCount();
+      });
+    updateSelectedAgentCount();
   }
 
   async function submitModal() {
     if (!state.apiConnected || state.runningDebate) return;
-    const payload = state.modalMode === 'demo'
-      ? { question: INIT.demo.question, backend: 'simulation' }
-      : {
-          question: (document.getElementById('nd-question')?.value || '').trim(),
-          options: [
-            (document.getElementById('nd-opt-a')?.value || '').trim(),
-            (document.getElementById('nd-opt-b')?.value || '').trim(),
-          ].filter(Boolean),
-          context: (document.getElementById('nd-context')?.value || '').trim(),
-          rounds: parseInt(document.getElementById('nd-rounds')?.value || '2', 10),
-          backend: 'ollama',
-          model: (document.getElementById('nd-model')?.value || 'qwen2.5:7b-instruct').trim(),
-          ollama_url: (document.getElementById('nd-url')?.value || 'http://localhost:11434').trim(),
-        };
+    const payload = {
+      question: (document.getElementById('nd-question')?.value || '').trim(),
+      options: [
+        (document.getElementById('nd-opt-a')?.value || '').trim(),
+        (document.getElementById('nd-opt-b')?.value || '').trim(),
+      ].filter(Boolean),
+      context: (document.getElementById('nd-context')?.value || '').trim(),
+      rounds: parseInt(document.getElementById('nd-rounds')?.value || '2', 10),
+      backend: 'auto',
+      provider: document.getElementById('nd-provider')?.value || 'auto',
+      agents: Array.from(document.querySelectorAll('.nd-agent:checked')).map(el => el.value),
+      model: (document.getElementById('nd-model')?.value || 'llama3.2:3b').trim(),
+      ollama_url: (state.health && state.health.ollama_url) || 'http://localhost:11434',
+    };
 
-    if (state.modalMode === 'ollama' && payload.question.length < 5) {
+    if (payload.question.length < 5) {
       toast('Enter a decision question (at least 5 characters).', 'warn');
+      return;
+    }
+    if (!payload.agents.length) {
+      toast('Select at least one council agent.', 'warn');
       return;
     }
 
     state.runningDebate = true;
+    if (payload.agents) {
+      state.liveParticipants = (state.agents || [])
+        .filter(a => payload.agents.includes(a.slug))
+        .map(a => a.name);
+    }
     renderModal();
+    let statusTimer = null;
+    const runId = payload.run_id || (payload.backend === 'auto'
+      ? crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`
+      : null);
+    if (runId) {
+      payload.run_id = runId;
+      state.liveStatus = { progress: 0, message: 'Starting independent analysis' };
+      state.liveLog = ['Starting independent analysis'];
+      statusTimer = window.setInterval(async () => {
+        try {
+          const status = await apiFetch(`/api/debates/status/${runId}`);
+          state.liveStatus = status;
+          state.liveLog = status.log || state.liveLog;
+          const submitBtn = document.getElementById('modal-submit');
+          if (submitBtn) submitBtn.textContent = `${status.message} (${status.progress}%)`;
+          const panel = document.getElementById('live-debate-panel');
+          if (panel) panel.style.display = 'block';
+          const label = document.getElementById('live-debate-progress-label');
+          if (label) label.textContent = `${status.progress}%`;
+          const bar = document.getElementById('live-debate-progress-bar');
+          if (bar) bar.style.width = `${status.progress}%`;
+          const log = document.getElementById('live-debate-log');
+          if (log) {
+            log.innerHTML = (status.log || []).map(line =>
+              `<div style="padding:5px 0;border-bottom:1px solid var(--line)">${esc(line)}</div>`
+            ).join('');
+            log.scrollTop = log.scrollHeight;
+          }
+          const participantEl = document.getElementById('live-debate-participants');
+          if (participantEl && Array.isArray(status.participants)) {
+            state.liveParticipants = status.participants;
+            participantEl.innerHTML = status.participants
+              .map(name => `<span class="badge badge-soft">${esc(name)}</span>`)
+              .join('');
+          }
+        } catch (_) {}
+      }, 1000);
+    }
     try {
       const res = await apiFetch('/api/debates', { method: 'POST', body: JSON.stringify(payload) });
       state.currentDebate = res.record;
@@ -2108,10 +2279,11 @@ JS = r"""
       renderAll();
       closeModal();
       switchTab('debate');
-      toast(res.simulated ? `Demo replayed & saved as #${res.debate_id}` : `Live debate #${res.debate_id} completed!`);
+      toast(`Live debate #${res.debate_id} completed!`);
     } catch (err) {
       toast(err.message, 'error');
     } finally {
+      if (statusTimer) window.clearInterval(statusTimer);
       state.runningDebate = false;
       renderModal();
     }
@@ -2119,9 +2291,427 @@ JS = r"""
 
   /* ---------- Navigation ---------- */
   function switchTab(name) {
+    state.currentTab = name;
+    if (state.currentMode !== 'council') switchMode('council', false);
     document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
     document.querySelectorAll('section.tab').forEach(s => s.classList.toggle('active', s.id === name));
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function switchMode(mode, scroll = true) {
+    state.currentMode = mode;
+    document.querySelectorAll('.mode-switch button').forEach(button => {
+      const active = button.dataset.mode === mode;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    document.getElementById('council-tabs').hidden = mode !== 'council';
+    document.querySelectorAll('section.tab').forEach(section => {
+      section.classList.toggle('active', mode === 'builder'
+        ? section.id === 'builder'
+        : section.id === state.currentTab);
+    });
+    document.querySelectorAll('[data-council-action]').forEach(button => {
+      button.hidden = mode !== 'council';
+    });
+    try {
+      localStorage.setItem('ai-council-mode', mode);
+    } catch (_) {
+      // Private browsing can disable local storage.
+    }
+    if (scroll) window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function renderAgents() {
+    const el = document.getElementById('agents-content');
+    if (!el) return;
+    const cards = (state.agents || []).map(a => `
+      <div class="card" style="margin:0">
+        <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start">
+          <div>
+            <h3 style="margin:0">${esc(a.name)}</h3>
+            <p class="muted" style="margin:4px 0">${esc(a.slug)} · ${esc(a.provider)}${a.model ? ' · ' + esc(a.model) : ''}</p>
+          </div>
+          <span class="badge ${a.active ? 'badge-teal' : 'badge-soft'}">${a.active ? 'Active' : 'Inactive'}</span>
+        </div>
+        <p style="min-height:48px">${esc(a.role_prompt || a.prompt || '')}</p>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-sm" type="button" data-edit-agent="${a.id}">Edit</button>
+          <button class="btn btn-sm" type="button" data-toggle-agent="${a.id}" data-active="${a.active ? '0' : '1'}">${a.active ? 'Deactivate' : 'Activate'}</button>
+        </div>
+      </div>`).join('');
+    el.innerHTML = `
+      <div class="section-head">
+        <div><h2>Agent Management</h2><p class="muted" style="margin:3px 0 0">Configure specialized council participants and model settings.</p></div>
+        <button class="btn btn-primary" type="button" id="btn-add-agent">+ Add Agent</button>
+      </div>
+      <div class="grid3" style="margin-bottom:16px">${cards}</div>`;
+    document.querySelectorAll('[data-toggle-agent]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.dataset.toggleAgent);
+        const existing = (state.agents || []).find(a => a.id === id);
+        if (!existing) return;
+        try {
+          const updated = await apiFetch(`/api/agents/${id}`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              slug: existing.slug,
+              name: existing.name,
+              role_prompt: existing.role_prompt || existing.prompt,
+              provider: existing.provider || 'ollama',
+              model: existing.model || null,
+              active: btn.dataset.active === '1',
+            }),
+          });
+          state.agents = (state.agents || []).map(a => a.id === id ? updated : a);
+          renderAgents();
+          toast(`${updated.name} ${updated.active ? 'activated' : 'deactivated'}`);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+    document.querySelectorAll('[data-edit-agent]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.dataset.editAgent);
+        const existing = (state.agents || []).find(a => a.id === id);
+        if (!existing) return;
+        const name = window.prompt('Agent name', existing.name);
+        if (name === null) return;
+        const rolePrompt = window.prompt('Role instructions', existing.role_prompt || existing.prompt || '');
+        if (rolePrompt === null) return;
+        const provider = window.prompt(
+          'Provider (ollama, openai, gemini, anthropic, xai)',
+          existing.provider || 'ollama'
+        );
+        if (provider === null) return;
+        const model = window.prompt(
+          'Model name',
+          existing.model || ({
+            ollama: 'llama3.2:3b',
+            openai: 'gpt-4o-mini',
+            gemini: 'gemini-2.0-flash',
+            anthropic: 'claude-3-5-sonnet-latest',
+            xai: 'grok-3-mini',
+          }[provider.trim().toLowerCase()] || '')
+        );
+        if (model === null) return;
+        try {
+          const updated = await apiFetch(`/api/agents/${id}`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              slug: existing.slug,
+              name: name.trim(),
+              role_prompt: rolePrompt.trim(),
+              provider: provider.trim().toLowerCase(),
+              model: model.trim() || null,
+              active: existing.active,
+            }),
+          });
+          state.agents = (state.agents || []).map(a => a.id === id ? updated : a);
+          renderAgents();
+          toast(`${updated.name} updated`);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+    const addBtn = document.getElementById('btn-add-agent');
+    if (addBtn) addBtn.addEventListener('click', async () => {
+      const name = window.prompt('New agent name');
+      if (!name) return;
+      const slug = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+      const rolePrompt = window.prompt('Role instructions');
+      if (!rolePrompt) return;
+      const provider = window.prompt(
+        'Provider (ollama, openai, gemini, anthropic, xai)',
+        'ollama'
+      );
+      if (!provider) return;
+      const model = window.prompt('Model name', provider.toLowerCase() === 'ollama' ? 'llama3.2:3b' : '');
+      try {
+        const created = await apiFetch('/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            slug,
+            name: name.trim(),
+            role_prompt: rolePrompt.trim(),
+            provider: provider.trim().toLowerCase(),
+            model: model?.trim() || null,
+            active: true,
+          }),
+        });
+        state.agents = [...(state.agents || []), created];
+        renderAgents();
+        toast(`${created.name} added`);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  }
+
+  function renderBuilder() {
+    const el = document.getElementById('builder-content');
+    if (!el) return;
+    const result = state.builderResult;
+    const files = result?.files || {};
+    const selectedAgents = new Set(state.builderAgents);
+    const contributions = Object.entries(result?.contributions || {});
+    const connectedProviders = providerChoices();
+    const hasProviders = connectedProviders.length > 0;
+    const listItems = (items) => (Array.isArray(items) ? items : items ? [items] : [])
+      .map(item => `<li>${esc(item)}</li>`).join('');
+    const conversation = (result?.messages || []).map(message => `
+      <div class="chat-message ${message.role === 'user' ? 'user' : 'assistant'}">
+        <b>${message.role === 'user' ? 'You' : 'AI Council'}</b>
+        <p>${esc(message.text)}</p>
+      </div>`).join('');
+    el.innerHTML = `
+      <div class="section-head">
+        <div>
+          <h2>Build with your AI team</h2>
+          <p class="muted" style="margin:3px 0 0">Start with a request, then keep chatting to refine the files and plan.</p>
+        </div>
+      </div>
+      ${state.apiConnected ? '' : '<div class="callout info">The App Builder needs the running app server to call your AI providers. Start the server, then reload this page to build an app.</div>'}
+      ${state.apiConnected && !hasProviders ? '<div class="callout">Connect an AI provider by adding a new key to <code>.env</code> or starting Ollama. Restart the server, then reload this page. Keys are read locally and are never shown in the UI.</div>' : ''}
+      ${state.builderSessions.length ? `
+        <div class="field" style="max-width:520px;margin-bottom:14px">
+          <label for="builder-session-picker">Recent builds</label>
+          <select id="builder-session-picker">
+            <option value="">Start a new build</option>
+            ${state.builderSessions.map(session => `<option value="${session.id}" ${String(session.id) === String(state.builderSessionId) ? 'selected' : ''}>${esc(shortText(session.task, 72))}</option>`).join('')}
+          </select>
+        </div>` : ''}
+      <div class="grid2">
+        <div class="card" style="margin:0">
+          <div class="field">
+            <label for="build-task">What should your app do?</label>
+            <textarea id="build-task" style="min-height:120px" placeholder="Example: A simple budget tracker where I can add expenses and see monthly totals...">${esc(state.builderTask)}</textarea>
+          </div>
+          <div class="field">
+            <label for="build-brief">Extra details <span class="muted">(optional)</span></label>
+            <textarea id="build-brief" style="min-height:82px" placeholder="Who will use it? Any design preferences or features to avoid?">${esc(state.builderBrief)}</textarea>
+          </div>
+          <div class="grid2">
+            <div class="field">
+              <label for="build-stack">Technology</label>
+              <select id="build-stack">
+                <option value="html_css_javascript" ${state.builderStack === 'html_css_javascript' ? 'selected' : ''}>HTML, CSS and JavaScript</option>
+                <option value="python_fastapi" ${state.builderStack === 'python_fastapi' ? 'selected' : ''}>Python and FastAPI</option>
+                <option value="react_fastapi" ${state.builderStack === 'react_fastapi' ? 'selected' : ''}>React and FastAPI</option>
+                <option value="node_express" ${state.builderStack === 'node_express' ? 'selected' : ''}>Node.js and Express</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="build-provider">AI providers</label>
+              <select id="build-provider">
+                <option value="auto" ${state.builderProvider === 'auto' ? 'selected' : ''}>Auto — use all connected AIs</option>
+                ${connectedProviders.map(provider => `<option value="${provider}" ${state.builderProvider === provider ? 'selected' : ''}>${providerLabels[provider] || provider}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <p class="muted" style="margin:0 0 14px">Auto shares work across every configured API and local model. ${connectedProviders.map(p => providerLabels[p]).join(' · ') || 'No providers connected yet.'}</p>
+          <div class="field">
+            <label>AI teammates <span class="muted">(${selectedAgents.size} selected)</span></label>
+            <div style="display:grid;gap:8px">
+              ${(state.agents || []).filter(a => a.slug !== 'jury').map(a => `
+                <label style="display:flex;align-items:flex-start;gap:9px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer">
+                  <input type="checkbox" class="build-agent" value="${esc(a.slug)}" ${a.active !== false && selectedAgents.has(a.slug) ? 'checked' : ''} ${a.active === false ? 'disabled' : ''}>
+                  <span><b>${esc(a.name)}</b><br><span class="muted">${a.active === false ? 'Inactive — enable under Manage AI team' : `${providerLabels[a.provider] || a.provider || 'Ollama'}${a.model ? ` · ${esc(a.model)}` : ''}`}</span></span>
+                </label>`).join('')}
+            </div>
+          </div>
+          <button class="btn btn-primary btn-wide" type="button" id="btn-run-builder" ${state.builderRunning || !state.apiConnected || !hasProviders ? 'disabled' : ''}>
+            ${state.builderRunning ? 'Your AI team is working…' : 'Create app draft'}
+          </button>
+          <p class="muted" style="margin:8px 0 0">Each AI shares advice. The Jury combines it into files you can review and download.</p>
+        </div>
+        <div class="card" style="margin:0">
+          <h3>${result ? 'Your coding chat' : 'Your app draft'}</h3>
+          ${result ? `
+            <p>${esc(result.summary || 'Your AI team finished its proposals.')}</p>
+            ${result.providers_used?.length ? `<p class="muted">Models used: ${result.providers_used.map(p => esc(providerLabels[p] || p)).join(' · ')}</p>` : ''}
+            <div class="chat-thread">${conversation}</div>
+            <div class="field" style="margin-top:14px">
+              <label for="builder-followup">Ask for a change or ask a question</label>
+              <textarea id="builder-followup" style="min-height:84px" placeholder="For example: Add a dark mode and make the buttons easier to tap on a phone...">${esc(state.builderFollowup)}</textarea>
+              <button class="btn btn-primary" type="button" id="btn-send-builder-message" ${state.builderRunning ? 'disabled' : ''}>${state.builderRunning ? 'Working…' : 'Send message'}</button>
+            </div>
+            ${result.plan?.length ? `<h4>Suggested plan</h4><ol>${listItems(result.plan)}</ol>` : ''}
+            ${result.next_steps?.length ? `<h4>Next steps</h4><ul>${listItems(result.next_steps)}</ul>` : ''}
+            ${result.assumptions?.length ? `<h4>Assumptions</h4><ul>${listItems(result.assumptions)}</ul>` : ''}
+            ${result.tests?.length ? `<h4>Checks to run</h4><ul>${listItems(result.tests)}</ul>` : ''}
+            ${result.risks?.length ? `<h4>Things to review</h4><ul>${listItems(result.risks)}</ul>` : ''}
+            ${Object.keys(files).length ? `<h4>Generated files</h4>
+              ${Object.entries(files).map(([path, content]) => `
+                <details style="margin:8px 0;border:1px solid var(--line);border-radius:8px;padding:10px">
+                  <summary><code>${esc(path)}</code></summary>
+                  <div style="display:flex;gap:8px;margin:10px 0">
+                    <button type="button" class="btn btn-sm" data-copy-build-file="${esc(path)}">Copy code</button>
+                    <button type="button" class="btn btn-sm" data-download-build-file="${esc(path)}">Download file</button>
+                  </div>
+                  <pre>${esc(content)}</pre>
+                </details>`).join('')}
+              <button type="button" class="btn btn-primary" id="btn-save-build-files" ${state.builderRunning ? 'disabled' : ''}>Save a project copy to this computer</button>
+              <p class="muted">Saves into a new versioned folder under <code>generated_apps</code>; it won't overwrite your existing app files.</p>
+              ${(result.saved_copies || []).length ? `<h4>Saved copies</h4><ul>${result.saved_copies.map(copy => `<li><code>${esc(copy.path)}</code> · ${esc(copy.file_count)} files</li>`).join('')}</ul>` : ''}
+            ` : '<p class="muted">No files were generated. Review agent advice below or try describing the requested files more specifically.</p>'}
+            ${contributions.length ? `<h4>Advice from each agent</h4>
+              ${contributions.map(([slug, advice]) => {
+                const agent = (state.agents || []).find(a => a.slug === slug);
+                const assigned = result.provider_assignments?.[slug] || {};
+                return `<details style="margin:8px 0;border:1px solid var(--line);border-radius:8px;padding:10px">
+                  <summary><b>${esc(agent?.name || slug)}</b> · ${esc(providerLabels[assigned.provider] || assigned.provider || 'AI agent')}${assigned.model ? ` / ${esc(assigned.model)}` : ''}${advice.error ? ' · Could not respond' : ''}</summary>
+                  ${advice.error ? `<p class="callout" style="margin:10px 0 0">${esc(advice.error)}</p>` : `
+                    ${advice.plan?.length ? `<h4>Advice and plan</h4><ul>${listItems(advice.plan)}</ul>` : ''}
+                    ${advice.risks?.length ? `<h4>Risks</h4><ul>${listItems(advice.risks)}</ul>` : ''}
+                    ${advice.assumptions?.length ? `<h4>Assumptions</h4><ul>${listItems(advice.assumptions)}</ul>` : ''}
+                    ${advice.tests?.length ? `<h4>Suggested checks</h4><ul>${listItems(advice.tests)}</ul>` : ''}
+                  `}
+                </details>`;
+              }).join('')}` : ''}
+          ` : `<p class="muted">Describe your app and select Create app draft to start a coding chat with your AI team.</p>`}
+        </div>
+      </div>`;
+    document.querySelectorAll('.build-agent').forEach(box => box.addEventListener('change', () => {
+      state.builderAgents = Array.from(document.querySelectorAll('.build-agent:checked')).map(item => item.value);
+      renderBuilder();
+    }));
+    const taskInput = document.getElementById('build-task');
+    const briefInput = document.getElementById('build-brief');
+    const stackInput = document.getElementById('build-stack');
+    const providerInput = document.getElementById('build-provider');
+    taskInput.addEventListener('input', () => { state.builderTask = taskInput.value; });
+    briefInput.addEventListener('input', () => { state.builderBrief = briefInput.value; });
+    stackInput.addEventListener('change', () => { state.builderStack = stackInput.value; });
+    providerInput.addEventListener('change', () => { state.builderProvider = providerInput.value; });
+    document.querySelectorAll('[data-copy-build-file]').forEach(button => button.addEventListener('click', async () => {
+      const content = files[button.dataset.copyBuildFile];
+      try {
+        await navigator.clipboard.writeText(content);
+        toast(`Copied ${button.dataset.copyBuildFile}`);
+      } catch (err) {
+        toast(`Could not copy code: ${err.message}`, 'error');
+      }
+    }));
+    document.querySelectorAll('[data-download-build-file]').forEach(button => button.addEventListener('click', () => {
+      const path = button.dataset.downloadBuildFile;
+      const blob = new Blob([files[path]], { type: 'text/plain' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = path.split('/').pop() || 'generated-file.txt';
+      link.click();
+      URL.revokeObjectURL(link.href);
+    }));
+    const saveFiles = document.getElementById('btn-save-build-files');
+    if (saveFiles) saveFiles.addEventListener('click', async () => {
+      if (!state.builderSessionId) return;
+      state.builderRunning = true;
+      renderBuilder();
+      try {
+        const response = await apiFetch(`/api/agent-sessions/${state.builderSessionId}/save`, { method: 'POST' });
+        state.builderResult.saved_copies = [
+          ...(state.builderResult.saved_copies || []),
+          { path: response.path, file_count: response.file_count },
+        ];
+        toast(`Project saved to ${response.path}`);
+      } catch (err) {
+        toast(`Could not save the project: ${err.message}`, 'error');
+      } finally {
+        state.builderRunning = false;
+        renderBuilder();
+      }
+    });
+    const run = document.getElementById('btn-run-builder');
+    if (run) run.addEventListener('click', async () => {
+      const task = state.builderTask.trim();
+      if (!task) {
+        toast('Describe what should be built.', 'warn');
+        return;
+      }
+      if (!state.builderAgents.length) {
+        toast('Select at least one active AI teammate.', 'warn');
+        return;
+      }
+      state.builderRunning = true;
+      renderBuilder();
+      try {
+        const response = await apiFetch('/api/agent-sessions', {
+          method: 'POST',
+          body: JSON.stringify({
+            task,
+            brief: state.builderBrief.trim(),
+            stack: state.builderStack,
+            agents: state.builderAgents,
+            provider: state.builderProvider,
+          }),
+        });
+        state.builderSessionId = response.session_id;
+        state.builderResult = response.result;
+        state.builderFollowup = '';
+        state.builderSessions = (await apiFetch('/api/agent-sessions')).sessions || state.builderSessions;
+        const failedAgents = Object.values(response.result.contributions || {}).filter(item => item.error).length;
+        toast(failedAgents ? `Build finished with ${failedAgents} agent${failedAgents === 1 ? '' : 's'} unavailable. Review the advice.` : 'Your AI team finished the build proposal.');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.builderRunning = false;
+        renderBuilder();
+      }
+    });
+    const send = document.getElementById('btn-send-builder-message');
+    if (send) send.addEventListener('click', async () => {
+      const message = state.builderFollowup.trim();
+      if (!message) {
+        toast('Write a change or question first.', 'warn');
+        return;
+      }
+      if (!state.builderSessionId) {
+        toast('Start a build before sending follow-up messages.', 'warn');
+        return;
+      }
+      state.builderRunning = true;
+      renderBuilder();
+      try {
+        const response = await apiFetch(`/api/agent-sessions/${state.builderSessionId}/messages`, {
+          method: 'POST',
+          body: JSON.stringify({ message }),
+        });
+        state.builderResult = response.result;
+        state.builderFollowup = '';
+        const failedAgents = Object.values(response.result.contributions || {}).filter(item => item.error).length;
+        toast(failedAgents ? `${failedAgents} AI teammate${failedAgents === 1 ? '' : 's'} could not reply. See the error below.` : 'Your AI team updated the app draft.');
+        state.builderSessions = (await apiFetch('/api/agent-sessions')).sessions || state.builderSessions;
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.builderRunning = false;
+        renderBuilder();
+      }
+    });
+    const sessionPicker = document.getElementById('builder-session-picker');
+    if (sessionPicker) sessionPicker.addEventListener('change', () => {
+      if (sessionPicker.value) loadBuilderSession(sessionPicker.value);
+    });
+  }
+
+  async function loadBuilderSession(id) {
+    try {
+      const session = await apiFetch(`/api/agent-sessions/${id}`);
+      state.builderSessionId = session.id;
+      state.builderTask = session.task || '';
+      state.builderBrief = session.brief?.brief || '';
+      state.builderStack = session.brief?.stack || 'html_css_javascript';
+      state.builderProvider = session.brief?.provider || 'auto';
+      state.builderAgents = session.brief?.agents || Object.keys(session.result?.contributions || {});
+      state.builderResult = session.result || null;
+      state.builderFollowup = '';
+      switchMode('builder');
+      renderBuilder();
+    } catch (err) {
+      toast(`Could not open this build: ${err.message}`, 'error');
+    }
   }
 
   function renderAll() {
@@ -2131,6 +2721,8 @@ JS = r"""
     renderGraph();
     renderOpinion();
     renderLab();
+    renderAgents();
+    renderBuilder();
     renderDatabase();
   }
 
@@ -2138,32 +2730,38 @@ JS = r"""
   document.querySelectorAll('nav.tabs button').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
+  document.querySelectorAll('.mode-switch button').forEach(button => {
+    button.addEventListener('click', () => switchMode(button.dataset.mode));
+  });
   document.getElementById('debate-picker').addEventListener('change', (e) => loadDebateById(e.target.value));
   document.getElementById('btn-new-debate').addEventListener('click', openModal);
   document.getElementById('btn-export-top').addEventListener('click', () => exportDebate('markdown'));
   document.getElementById('modal-close').addEventListener('click', closeModal);
   document.getElementById('modal-cancel').addEventListener('click', closeModal);
   document.getElementById('modal-backdrop').addEventListener('click', (e) => { if (e.target.id === 'modal-backdrop') closeModal(); });
-  document.getElementById('mode-ollama').addEventListener('click', () => { state.modalMode = 'ollama'; renderModal(); });
-  document.getElementById('mode-demo').addEventListener('click', () => { state.modalMode = 'demo'; renderModal(); });
   document.getElementById('modal-submit').addEventListener('click', submitModal);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
   document.getElementById('footer-ts').textContent = 'Snapshot ' + new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 
   renderAll();
+  try {
+    const savedMode = localStorage.getItem('ai-council-mode');
+    if (savedMode === 'builder') switchMode('builder', false);
+  } catch (_) {
+    // Private browsing can disable local storage.
+  }
   refreshAll();
 })();
 """
 
 
-def build_dashboard(demo: dict, lab: dict, counts: dict, image_paths: dict, out_path: str | Path) -> None:
+def build_dashboard(lab: dict, counts: dict, image_paths: dict, out_path: str | Path) -> None:
     from .demo import AGENTS
 
     imgs = {k: _b64(v) for k, v in image_paths.items() if Path(v).exists()}
     # Omit bulky per-item array from embedded HTML payload (already persisted in SQLite).
     lab_slim = {k: v for k, v in lab.items() if k != "item_summary"}
     initial_data = {
-        "demo": demo,
         "lab": lab_slim,
         "counts": counts,
         "agents": [{"slug": s, "name": n, "prompt": p} for s, n, p in AGENTS],
@@ -2191,34 +2789,41 @@ def build_dashboard(demo: dict, lab: dict, counts: dict, image_paths: dict, out_
         </div>
         <div>
           <h1>AI Council</h1>
-          <p class="brand-sub">Explainable multi-agent debate, Devil's Advocate critique &amp; Jury evaluation</p>
+          <p class="brand-sub">Debate ideas. Build apps together.</p>
         </div>
       </div>
       <div class="status-actions">
         <span class="status-pill offline" id="status-pill"><i class="status-dot"></i><span id="status-text">Initializing…</span></span>
-        <button class="btn btn-hero-ghost btn-sm" id="btn-export-top">Export Report</button>
-        <button class="btn btn-hero btn-sm" id="btn-new-debate">+ New Debate</button>
+        <button class="btn btn-hero-ghost btn-sm" id="btn-export-top" data-council-action>Export Report</button>
+        <button class="btn btn-hero btn-sm" id="btn-new-debate" data-council-action>+ New Debate</button>
       </div>
     </div>
-    <div class="context-bar">
+    <div class="context-bar" data-council-action>
       <div class="debate-picker-wrap">
         <label for="debate-picker">Debate</label>
         <select id="debate-picker" class="debate-picker"></select>
       </div>
-      <span class="badge badge-sim" id="active-source-badge">Simulated Debate</span>
     </div>
   </div>
 </header>
 
-<nav class="tabs">
+<nav class="mode-switch" aria-label="Main modes">
   <div class="inner">
-    <button class="active" data-tab="overview">Overview</button>
-    <button data-tab="debate">Debate Transcript</button>
-    <button data-tab="graph">Argument Graph</button>
-    <button data-tab="opinion">Opinion Evolution</button>
-    <button data-tab="lab">Evaluation Lab</button>
-    <button data-tab="db">Database</button>
-    <button data-tab="method">Method &amp; Setup</button>
+    <button class="active" type="button" data-mode="council" aria-pressed="true">Debates &amp; Council</button>
+    <button type="button" data-mode="builder" aria-pressed="false">App Builder</button>
+  </div>
+</nav>
+
+<nav class="tabs" id="council-tabs" aria-label="Debates and council pages">
+  <div class="inner">
+    <button class="active" data-tab="overview">Decision summary</button>
+    <button data-tab="debate">What each AI said</button>
+    <button data-tab="graph">How ideas connect</button>
+    <button data-tab="opinion">How views changed</button>
+    <button data-tab="lab">Compare AI methods</button>
+    <button data-tab="agents">Manage AI team</button>
+    <button data-tab="db">Debate history</button>
+    <button data-tab="method">About &amp; setup</button>
   </div>
 </nav>
 
@@ -2228,12 +2833,14 @@ def build_dashboard(demo: dict, lab: dict, counts: dict, image_paths: dict, out_
   <section class="tab" id="graph"><div id="graph-content"></div></section>
   <section class="tab" id="opinion"><div id="opinion-content"></div></section>
   <section class="tab" id="lab"><div id="lab-content"></div></section>
+  <section class="tab" id="agents"><div id="agents-content"></div></section>
+  <section class="tab" id="builder"><div id="builder-content"></div></section>
   <section class="tab" id="db"><div id="db-content"></div></section>
 
   <section class="tab" id="method">
     <div class="section-head">
       <div>
-        <h2>Method, Caveats &amp; Live Setup</h2>
+        <h2>About and setup</h2>
         <p class="muted" style="margin:3px 0 0">Transparent separation of real platform code vs simulated prototype data.</p>
       </div>
     </div>
@@ -2242,8 +2849,8 @@ def build_dashboard(demo: dict, lab: dict, counts: dict, image_paths: dict, out_
         <h3>What is Real Code</h3>
         <ul class="clean-list">
           <li><b>10-table SQLite database</b> with additive migrations, cascading deletes, and full debate round-tripping (<code>council/schema.sql</code>, <code>council/db.py</code>).</li>
-          <li><b>FastAPI backend</b> with live Ollama probing, debate lifecycle CRUD, Markdown/JSON export, and Lab re-runs (<code>app.py</code>).</li>
-          <li><b>Live orchestrator</b> with Pydantic validation, retry loops, and graph construction (<code>council/orchestrator.py</code>, <code>council/llm.py</code>).</li>
+          <li><b>FastAPI backend</b> with local and hosted AI providers, debate history, app-building chat, and report exports (<code>app.py</code>).</li>
+          <li><b>Live orchestrator</b> with response validation, retry loops, and graph construction (<code>council/orchestrator.py</code>, <code>council/llm.py</code>).</li>
           <li><b>Evaluation statistics</b>: exact Wilson CIs and paired exact McNemar tests (<code>council/eval_lab.py</code>).</li>
           <li><b>Interactive dashboard</b> with dynamic SVG argument graphs, opinion charts, and live filtering.</li>
         </ul>
@@ -2251,18 +2858,18 @@ def build_dashboard(demo: dict, lab: dict, counts: dict, image_paths: dict, out_
       <div class="card" style="margin-bottom:0">
         <h3>What is Simulated</h3>
         <ul class="clean-list">
-          <li><b>Built-in demo debate</b> (<code>council/demo.py</code>): authored example showing position, confidence, claims, Devil's Advocate challenges, concessions, and Jury report.</li>
           <li><b>Evaluation Lab metrics</b>: generated from a probabilistic simulator with correlated wrong priors (ρ = 0.22 default), claim verification probabilities, and simulated token/latency costs.</li>
           <li>Do not cite simulated Lab figures as empirical evidence about real LLMs.</li>
         </ul>
       </div>
     </div>
     <div class="card" style="margin-top:16px">
-      <h3>Running with a Real Local LLM (Ollama)</h3>
+      <h3>Connect AI providers</h3>
+      <p>Copy <code>.env.example</code> to <code>.env</code>, replace the placeholders with your provider keys, and restart the server. The app reads keys locally; do not paste them into the app or share them in chat. You can connect OpenAI, Google Gemini, Anthropic, xAI, and/or Ollama.</p>
       <pre>ollama serve
-ollama pull qwen2.5:7b-instruct
+ollama pull llama3.2:3b
 python -m uvicorn app:app --host 0.0.0.0 --port 8000</pre>
-      <p class="muted" style="margin:8px 0 0">Once Ollama is running, the header pill turns green and <b>+ New Debate</b> unlocks live model debates. Interactive API docs are available at <a href="/docs" target="_blank" rel="noopener"><code>/docs</code></a>.</p>
+      <p class="muted" style="margin:8px 0 0">The AI-ready indicator shows when at least one provider is available. Interactive API docs are available at <a href="/docs" target="_blank" rel="noopener"><code>/docs</code></a>.</p>
     </div>
   </section>
 </main>
@@ -2274,16 +2881,6 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8000</pre>
       <button class="modal-close" id="modal-close" aria-label="Close">&times;</button>
     </div>
     <div class="modal-body">
-      <div class="mode-tabs">
-        <div class="mode-card" id="mode-ollama">
-          <strong>Live Model (Ollama)</strong>
-          <span>Run any custom question locally</span>
-        </div>
-        <div class="mode-card" id="mode-demo">
-          <strong>Built-in Demo Replay</strong>
-          <span>Test full DB persistence without GPU</span>
-        </div>
-      </div>
       <div id="modal-fields" style="display:grid;gap:12px"></div>
     </div>
     <div class="modal-foot">

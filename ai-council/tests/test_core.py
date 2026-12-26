@@ -16,6 +16,7 @@ from council.charts import opinion_series  # noqa: E402
 from council.demo import AGENTS, DEMO  # noqa: E402
 from council.eval_lab import mcnemar_exact, run_lab, wilson_ci  # noqa: E402
 from council.orchestrator import JuryModel, TurnModel, _extract_json, build_graph, run_council  # noqa: E402
+from council.providers import provider_status  # noqa: E402
 
 
 # ---------- database ----------
@@ -27,6 +28,7 @@ def test_schema_persist_and_load(tmp_path):
     assert set(counts) == {
         "users", "agents", "debates", "debate_participants", "debate_rounds",
         "messages", "arguments", "evidence", "evaluations", "final_reports",
+        "agent_sessions",
     }
     debate_id = db.persist_demo_debate(conn, DEMO, AGENTS)
     counts = db.table_counts(conn)
@@ -172,6 +174,11 @@ def test_extract_json_handles_fences_and_prose():
         _extract_json("no json here")
 
 
+def test_provider_status_has_requested_backends():
+    status = provider_status()
+    assert set(status) == {"openai", "gemini", "anthropic", "xai"}
+
+
 def test_turn_model_coerces_and_clamps():
     t = TurnModel(position="A", confidence="1.7", statement="hello")
     assert t.confidence == 1.0
@@ -238,11 +245,21 @@ def test_run_council_with_mock_backend(tmp_path):
             })
 
     mock = MockBackend()
-    debate = run_council("Postgres or SQLite?", ["Use Postgres", "Use SQLite"], "Web SaaS", mock, rounds=1)
+    live_updates = []
+    debate = run_council(
+        "Postgres or SQLite?",
+        ["Use Postgres", "Use SQLite"],
+        "Web SaaS",
+        mock,
+        rounds=1,
+        progress_callback=live_updates.append,
+    )
     assert len(debate["rounds"]) == 3
     assert debate["jury"]["recommendation"] == "Use Postgres"
     assert len(debate["graph"]["nodes"]) >= 7
     assert mock.calls == (6 * 3 + 1) + 1  # opening + 1 debate + final + jury + 1 retry
+    assert any("opening:" in update for update in live_updates)
+    assert any("final:" in update for update in live_updates)
 
     conn = db.connect(tmp_path / "live.sqlite")
     db.init_db(conn)
@@ -271,16 +288,29 @@ def test_api_health_and_index(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok" and "db_counts" in body and "ollama_available" in body
+    assert body["db_counts"]["debates"] == 0
     if (ROOT / "dashboard.html").exists():
         r = client.get("/")
         assert r.status_code == 200 and "AI Council" in r.text
+        assert 'data-mode="council"' in r.text
+        assert 'data-mode="builder"' in r.text
+        assert 'data-tab="builder"' not in r.text
+        assert "Advice from each agent" in r.text
+        assert "Example debate" not in r.text
+        assert "No debates yet" in r.text
 
 
-def test_api_debate_lifecycle(client):
-    r = client.post("/api/debates", json={"question": DEMO["question"], "backend": "simulation"})
+def test_api_debate_lifecycle(client, monkeypatch):
+    monkeypatch.setattr("app.check_ollama_status", lambda *args, **kwargs: {"available": True})
+    monkeypatch.setattr("council.orchestrator.run_council", lambda *args, **kwargs: DEMO)
+    r = client.post("/api/debates", json={
+        "question": DEMO["question"],
+        "backend": "auto",
+        "provider": "ollama",
+    })
     assert r.status_code == 200
     body = r.json()
-    assert body["simulated"] is True
+    assert body["simulated"] is False
     debate_id = body["debate_id"]
     assert body["record"]["jury"]["recommendation"] == "Use an existing platform"
 
@@ -295,6 +325,9 @@ def test_api_debate_lifecycle(client):
     assert md.status_code == 200 and "# AI Council Decision Report" in md.text
     js = client.get(f"/api/debates/{debate_id}/export?format=json")
     assert js.status_code == 200 and js.json()["id"] == debate_id
+    pdf = client.get(f"/api/debates/{debate_id}/export?format=pdf")
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"].startswith("application/pdf")
 
     summary = client.get("/api/db/summary")
     assert summary.status_code == 200 and summary.json()["counts"]["debates"] >= 1
@@ -304,10 +337,37 @@ def test_api_debate_lifecycle(client):
     assert client.delete(f"/api/debates/{debate_id}").status_code == 404
 
 
-def test_api_simulation_rejects_new_question(client):
-    r = client.post("/api/debates", json={"question": "Should we hire a designer or a developer?"})
+def test_api_removes_seeded_debate_but_keeps_user_debates(client):
+    import app as app_module
+
+    conn = db.connect(app_module.DB_PATH)
+    seeded_id = db.persist_demo_debate(conn, DEMO, AGENTS)
+    user_debate_id = db.persist_demo_debate(
+        conn,
+        DEMO,
+        AGENTS,
+        backend="ollama",
+        simulated=False,
+        model="ollama",
+        user_name="local_user",
+    )
+    conn.close()
+
+    debates = client.get("/api/debates").json()["debates"]
+    assert [debate["id"] for debate in debates] == [user_debate_id]
+    assert client.get(f"/api/debates/{seeded_id}").status_code == 404
+    conn = db.connect(app_module.DB_PATH)
+    assert conn.execute("SELECT COUNT(*) FROM users WHERE name='demo_user'").fetchone()[0] == 0
+    conn.close()
+
+
+def test_api_rejects_built_in_simulation_mode(client):
+    r = client.post("/api/debates", json={
+        "question": "Should we hire a designer or a developer?",
+        "backend": "simulation",
+    })
     assert r.status_code == 422
-    assert "ollama" in r.json()["detail"].lower()
+    assert "backend" in str(r.json()["detail"])
 
 
 def test_api_lab(client):
@@ -319,3 +379,150 @@ def test_api_lab(client):
     data = r.json()
     assert data["meta"]["seed"] == 7 and data["meta"]["shared_bias_rho"] == pytest.approx(0.3)
     assert client.get("/api/db/summary").json()["counts"]["evaluations"] == 180
+
+
+def test_api_agent_management_and_selection(client):
+    listed = client.get("/api/agents")
+    assert listed.status_code == 200
+    assert len(listed.json()["agents"]) >= 7
+
+    created = client.post("/api/agents", json={
+        "slug": "domain_specialist",
+        "name": "Domain Specialist",
+        "role_prompt": "Evaluate domain-specific constraints and operational tradeoffs.",
+        "provider": "ollama",
+        "model": "llama3.2:3b",
+        "active": True,
+    })
+    assert created.status_code == 200
+    agent = created.json()
+    assert agent["slug"] == "domain_specialist"
+    assert agent["active"] is True
+
+    updated = client.put(f"/api/agents/{agent['id']}", json={
+        "slug": "domain_specialist",
+        "name": "Operations Specialist",
+        "role_prompt": "Evaluate operational constraints, staffing and delivery tradeoffs.",
+        "provider": "xai",
+        "model": "grok-3-mini",
+        "active": False,
+    })
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Operations Specialist"
+    assert updated.json()["provider"] == "xai"
+    assert updated.json()["active"] is False
+
+    performance = client.get(f"/api/agents/{agent['id']}/performance")
+    assert performance.status_code == 200
+    assert performance.json()["appearances"] == 0
+
+
+def test_api_app_builder_combines_advice_and_surfaces_agent_errors(client, monkeypatch, tmp_path):
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        "app.check_ollama_status",
+        lambda *args, **kwargs: {"available": True},
+    )
+
+    def mock_generate(_self, system, _user):
+        if "Jury / Chief Software Architect" in system:
+            return json.dumps({
+                "summary": "A simple starter app.",
+                "plan": ["Create the app page."],
+                "files": {"index.html": "<h1>Hello</h1>"},
+                "risks": [],
+                "assumptions": [],
+                "tests": [],
+                "next_steps": [],
+            })
+        if "Financial Analyst" in system:
+            raise ConnectionError("Provider API key is missing")
+        return json.dumps({
+            "plan": ["Keep the first version small."],
+            "files": {},
+            "risks": [],
+            "assumptions": [],
+            "tests": ["Open the page in a browser."],
+        })
+
+    monkeypatch.setattr("council.llm.OllamaBackend.generate", mock_generate)
+    response = client.post("/api/agent-sessions", json={
+        "task": "Build a simple welcome page.",
+        "agents": ["technology_architect", "financial_analyst"],
+        "provider": "ollama",
+    })
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["summary"] == "A simple starter app."
+    assert result["files"]["index.html"] == "<h1>Hello</h1>"
+    assert result["contributions"]["technology_architect"]["plan"]
+    assert "Provider API key is missing" in result["contributions"]["financial_analyst"]["error"]
+    session_id = response.json()["session_id"]
+    followup = client.post(
+        f"/api/agent-sessions/{session_id}/messages",
+        json={"message": "Make the welcome page easier to use on a phone."},
+    )
+    assert followup.status_code == 200
+    assert len(followup.json()["result"]["messages"]) == 4
+    assert followup.json()["result"]["files"]["index.html"] == "<h1>Hello</h1>"
+    sessions = client.get("/api/agent-sessions").json()["sessions"]
+    assert sessions[0]["task"] == "Build a simple welcome page."
+
+    saved = client.post(f"/api/agent-sessions/{session_id}/save")
+    assert saved.status_code == 200
+    assert saved.json()["path"] == f"generated_apps/session-{session_id}/version-1"
+    assert (tmp_path / saved.json()["path"] / "index.html").read_text(encoding="utf-8") == "<h1>Hello</h1>"
+    second_save = client.post(f"/api/agent-sessions/{session_id}/save")
+    assert second_save.status_code == 200
+    assert second_save.json()["path"].endswith("version-2")
+
+    conn = db.connect(app_module.DB_PATH)
+    row = conn.execute("SELECT result_json FROM agent_sessions WHERE id=?", (session_id,)).fetchone()
+    saved_result = json.loads(row["result_json"])
+    saved_result["files"] = {"../escape.txt": "unsafe"}
+    conn.execute(
+        "UPDATE agent_sessions SET result_json=? WHERE id=?",
+        (json.dumps(saved_result), session_id),
+    )
+    conn.commit()
+    conn.close()
+    unsafe_save = client.post(f"/api/agent-sessions/{session_id}/save")
+    assert unsafe_save.status_code == 422
+    assert not (tmp_path / "escape.txt").exists()
+    assert not (tmp_path / "generated_apps" / f"session-{session_id}" / "version-3").exists()
+    saved_result["files"] = {}
+    conn = db.connect(app_module.DB_PATH)
+    conn.execute(
+        "UPDATE agent_sessions SET result_json=? WHERE id=?",
+        (json.dumps(saved_result), session_id),
+    )
+    conn.commit()
+    conn.close()
+    assert client.post(f"/api/agent-sessions/{session_id}/save").status_code == 422
+
+
+def test_auto_provider_assignment_uses_every_configured_provider(monkeypatch):
+    import app as app_module
+
+    providers = {
+        "openai": {"configured": True},
+        "gemini": {"configured": True},
+        "anthropic": {"configured": True},
+        "xai": {"configured": True},
+    }
+    monkeypatch.setattr(app_module, "provider_status", lambda: providers)
+    monkeypatch.setattr(
+        app_module,
+        "check_ollama_status",
+        lambda *args, **kwargs: {"available": False},
+    )
+    slugs = ["technology_architect", "financial_analyst", "security_expert"]
+    specs = {
+        **{slug: {"provider": "ollama", "model": None} for slug in slugs},
+        "jury": {"provider": "ollama", "model": None},
+    }
+    resolved, used = app_module._assign_providers(specs, slugs, "auto")
+    assert [resolved[slug]["provider"] for slug in slugs] == ["openai", "gemini", "anthropic"]
+    assert "xai" in used

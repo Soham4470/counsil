@@ -19,6 +19,7 @@ TABLES = [
     "evidence",
     "evaluations",
     "final_reports",
+    "agent_sessions",
 ]
 
 # Additive column migrations so older SQLite files upgrade cleanly.
@@ -31,6 +32,9 @@ _MIGRATIONS = [
     ("debates", "graph_json", "TEXT"),
     ("debate_rounds", "label", "TEXT"),
     ("messages", "replies_to", "TEXT"),
+    ("agents", "provider", "TEXT NOT NULL DEFAULT 'ollama'"),
+    ("agents", "model", "TEXT"),
+    ("agents", "active", "INTEGER NOT NULL DEFAULT 1"),
 ]
 
 _PHASE_LABELS = {
@@ -53,6 +57,14 @@ def init_db(conn: sqlite3.Connection) -> None:
         existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         if col not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    conn.commit()
+
+
+def ensure_default_agents(conn: sqlite3.Connection, agents: list[tuple[str, str, str]]) -> None:
+    conn.executemany(
+        "INSERT OR IGNORE INTO agents (slug, name, role_prompt) VALUES (?, ?, ?)",
+        agents,
+    )
     conn.commit()
 
 
@@ -232,6 +244,93 @@ def table_counts(conn: sqlite3.Connection) -> dict[str, int]:
     return {t: int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]) for t in TABLES}
 
 
+def list_agents(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, slug, name, role_prompt, provider, model, active "
+        "FROM agents ORDER BY id"
+    ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "slug": r["slug"],
+            "name": r["name"],
+            "role_prompt": r["role_prompt"],
+            "provider": r["provider"] or "ollama",
+            "model": r["model"],
+            "active": bool(r["active"]),
+        }
+        for r in rows
+    ]
+
+
+def get_agent(conn: sqlite3.Connection, agent_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT id, slug, name, role_prompt, provider, model, active "
+        "FROM agents WHERE id = ?",
+        (agent_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "slug": row["slug"],
+        "name": row["name"],
+        "role_prompt": row["role_prompt"],
+        "provider": row["provider"] or "ollama",
+        "model": row["model"],
+        "active": bool(row["active"]),
+    }
+
+
+def upsert_agent(
+    conn: sqlite3.Connection,
+    *,
+    agent_id: int | None = None,
+    slug: str,
+    name: str,
+    role_prompt: str,
+    provider: str = "ollama",
+    model: str | None = None,
+    active: bool = True,
+) -> dict:
+    slug = slug.strip().lower().replace("-", "_").replace(" ", "_")
+    if not slug or not name.strip() or not role_prompt.strip():
+        raise ValueError("slug, name, and role_prompt are required")
+    if agent_id is not None:
+        conn.execute(
+            "UPDATE agents SET slug=?, name=?, role_prompt=?, provider=?, model=?, active=? "
+            "WHERE id=?",
+            (
+                slug,
+                name.strip(),
+                role_prompt.strip(),
+                provider.strip().lower(),
+                model.strip() if model and model.strip() else None,
+                1 if active else 0,
+                agent_id,
+            ),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO agents (slug, name, role_prompt, provider, model, active) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                slug,
+                name.strip(),
+                role_prompt.strip(),
+                provider.strip().lower(),
+                model.strip() if model and model.strip() else None,
+                1 if active else 0,
+            ),
+        )
+        agent_id = int(conn.execute("SELECT id FROM agents WHERE slug=?", (slug,)).fetchone()[0])
+    conn.commit()
+    result = get_agent(conn, int(agent_id))
+    if result is None:
+        raise RuntimeError("agent persistence failed")
+    return result
+
+
 def list_debates_summary(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
         "SELECT d.id, d.question, d.context, d.mode, d.backend, d.simulated, d.model, d.status, d.created_at, "
@@ -356,6 +455,21 @@ def delete_debate(conn: sqlite3.Connection, debate_id: int) -> bool:
     conn.execute("DELETE FROM debates WHERE id = ?", (debate_id,))
     conn.commit()
     return True
+
+
+def remove_seeded_demo_debates(conn: sqlite3.Connection) -> int:
+    rows = conn.execute(
+        "SELECT d.id FROM debates d JOIN users u ON u.id=d.user_id "
+        "WHERE u.name='demo_user' AND d.backend='simulation' AND d.simulated=1"
+    ).fetchall()
+    for row in rows:
+        delete_debate(conn, int(row["id"]))
+    conn.execute(
+        "DELETE FROM users WHERE name='demo_user' "
+        "AND NOT EXISTS (SELECT 1 FROM debates WHERE user_id=users.id)"
+    )
+    conn.commit()
+    return len(rows)
 
 
 def export_debate_markdown(record: dict) -> str:

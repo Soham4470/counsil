@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+data/council.sqlite
+generated_apps/
+.DS_Store
+.env

@@ -1,4 +1,4 @@
-# AI Council: simulated prototype
+# AI Council
 
 A runnable build of the decision core for **AI Council, an explainable multi-agent decision intelligence platform**.
 It runs the six-agent debate with a Devil's Advocate and a Jury, stores everything in the ten-table SQLite schema from the synopsis, and runs an Evaluation Lab that compares:
@@ -14,12 +14,11 @@ It runs the six-agent debate with a Devil's Advocate and a Jury, stores everythi
 
 ## Important: what is simulated
 
-No language model was called. This sandbox has no GPU and no Ollama, so:
+No language model was called while building this prototype. There is no preloaded debate; start one from **+ New Debate**. The Evaluation Lab:
 
-- the **demo debate** (the custom-website question) is authored text showing the exact structure your agents should emit (position, confidence, claims tagged as assumptions, who answers whom, concessions, Jury report);
-- the **Evaluation Lab** numbers come from a probabilistic simulator (`council/eval_lab.py`) with a shared-error rate, a verification model and simulated token and time costs.
+- uses a probabilistic simulator (`council/eval_lab.py`) with a shared-error rate, a verification model, and simulated token and time costs.
 
-The metric definitions, the statistics (Wilson intervals, paired exact McNemar tests), the database, and the charts are real code. Do not present the Lab numbers as evidence about real models.
+The metric definitions, statistics (Wilson intervals, paired exact McNemar tests), database, and charts are real code. Do not present the Lab numbers as evidence about real models.
 
 ## Run the application
 
@@ -31,8 +30,17 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
 Open `http://localhost:8000` for the dashboard. Interactive API docs are at `http://localhost:8000/docs`.
-The API works with no LLM for the built-in demo question (simulation backend); any new question needs a
-running Ollama server (`backend: "ollama"`).
+Live debates and app builds need at least one configured provider. New installations start with an empty debate history.
+
+The dashboard has two main modes:
+
+- **Debates & Council** keeps debate history, plain-language summaries, each AI's response, comparisons, and team settings together.
+- **App Builder** starts a coding chat: ask for an app, request changes in follow-up messages, review each AI's advice, and copy, download, or explicitly save the updated files as a new workspace version.
+
+Live debates and app builds can use OpenAI, Google Gemini, Anthropic, xAI, and Ollama. In **App Builder**, Auto distributes selected agents across every configured provider. The keys are loaded from the local `.env` file and are never returned by the API.
+
+Copy `.env.example` to `.env` and replace its placeholders with your provider keys, then restart the server. `.env` is ignored by Git. Any real keys previously placed in `.env.example` should be revoked and replaced before use.
+Saved builder projects go under `generated_apps/session-<id>/version-<n>` and do not overwrite the app's source files.
 
 Or run only the static simulation (no server):
 
@@ -43,8 +51,8 @@ python3 run_sim.py
 Outputs:
 
 - `dashboard.html`: self-contained dashboard (open in any browser)
-- `data/eval_lab.png`, `data/opinion_evolution.png`, `data/argument_graph.png`
-- `data/council.sqlite`: database with the demo debate persisted
+- `data/eval_lab.png`
+- `data/council.sqlite`: database with saved debates and Evaluation Lab results
 - `data/results.json`: all results
 
 ### API
@@ -52,13 +60,23 @@ Outputs:
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/` | interactive dashboard page |
-| GET | `/api/health` | service, SQLite counts, and live Ollama status |
+| GET | `/api/health` | service, SQLite counts, and connected provider status |
 | GET | `/api/db/summary` | table counts, stored debates, and evaluation aggregates |
 | GET | `/api/debates` | list stored debates |
 | GET | `/api/debates/{id}` | one debate: rounds, turns, claims, evidence, graph, Jury report |
-| GET | `/api/debates/{id}/export` | download report (`?format=markdown` or `?format=json`) |
+| GET | `/api/debates/{id}/export` | download report (`?format=markdown`, `json`, or `pdf`) |
 | DELETE | `/api/debates/{id}` | delete a stored debate and its dependent rows |
-| POST | `/api/debates` | run a debate: `{question, options, context, rounds, backend: "simulation" \| "ollama", model, ollama_url}` |
+| POST | `/api/debates` | run a live debate: `{question, options, context, rounds, backend: "auto", provider, agents}` |
+| GET | `/api/debates/status/{run_id}` | live AI debate progress |
+| GET | `/api/agents` | list persistent agent configurations |
+| POST | `/api/agents` | add an agent |
+| PUT | `/api/agents/{id}` | edit or activate/deactivate an agent |
+| GET | `/api/agents/{id}/performance` | agent appearance and confidence statistics |
+| POST | `/api/agent-sessions` | start a multi-provider app-building session |
+| GET | `/api/agent-sessions` | list saved app-building sessions |
+| GET | `/api/agent-sessions/{id}` | retrieve one saved app-building session |
+| POST | `/api/agent-sessions/{id}/messages` | continue an app-building coding chat |
+| POST | `/api/agent-sessions/{id}/save` | save generated files as a new version under `generated_apps/` |
 | GET | `/api/lab` | Evaluation Lab results |
 | POST | `/api/lab/run` | re-run the Lab simulation with `{seed, shared_bias_rho, persist}` |
 
@@ -67,14 +85,27 @@ Example:
 ```bash
 curl -X POST http://localhost:8000/api/debates \
   -H "Content-Type: application/json" \
-  -d '{"question": "Should I build my own website for an online business or use an existing platform?", "backend": "simulation"}'
+  -d '{"question": "Should our team build or buy a scheduling tool?", "backend": "auto", "provider": "auto"}'
 ```
 
 ### Tests
 
 ```bash
-python3 -m pytest -q      # 12 tests: schema, stats, Lab invariants, API, orchestrator helpers
+python3 -m pytest tests/test_core.py -q --import-mode=importlib
 ```
+
+### Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama server used by live debates |
+| `OLLAMA_MODEL` | `llama3.2:3b` | Default local model |
+| `OPENAI_API_KEY` | unset | OpenAI / ChatGPT access |
+| `GOOGLE_API_KEY` | unset | Google Gemini access |
+| `ANTHROPIC_API_KEY` | unset | Anthropic Claude access |
+| `XAI_API_KEY` | unset | xAI Grok access |
+
+Saved debates are stored in `data/council.sqlite`. The database is initialized and migrated automatically on startup; any old built-in demo debate is removed while user-created debates are preserved.
 
 ### Docker
 
@@ -92,7 +123,7 @@ ai-council/
   dashboard.html          generated, self-contained UI
   Dockerfile, requirements.txt, .gitignore
   council/
-    demo.py               agents, prompt roles, the authored demo debate, argument graph
+    demo.py               default agents and prompt roles
     schema.sql            ten tables: users, agents, debates, debate_participants,
                           debate_rounds, messages, arguments, evidence, evaluations, final_reports
     db.py                 SQLite persistence + load_debate roundtrip
@@ -130,7 +161,7 @@ Each of 30 synthetic items has a difficulty value. For each run:
 
 ## Swapping in the real model
 
-1. On a laptop with Ollama running (`ollama pull qwen2.5:7b-instruct`), fill in `run_council(question, backend)` using
+1. On a laptop with Ollama running (`ollama pull llama3.2:3b`), fill in `run_council(question, backend)` using
    `council/llm.py`: opening prompts, debate prompts on the transcript, then the Jury prompt. Validate every
    response with a Pydantic model (position, confidence, statement, claims).
 2. Replace `simulate_condition` with real runs. Keep the metric names (`correct`, `evidence_q`,

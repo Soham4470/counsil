@@ -26,7 +26,13 @@ class ClaimModel(BaseModel):
     topic: str = "general"
     text: str
     stance: Literal["supports", "attacks"] = "supports"
-    evidence: Literal["assumption", "verified", "unsupported"] = "assumption"
+    evidence: Literal[
+        "assumption",
+        "verified",
+        "partially_supported",
+        "unsupported",
+        "contradicted",
+    ] = "assumption"
 
 
 class TurnModel(BaseModel):
@@ -139,24 +145,26 @@ def _call_jury(backend, question: str, options: list[str], transcript: str, retr
     )
 
 
-def _transcript(rounds: list[dict]) -> str:
+def _transcript(rounds: list[dict], agent_names: dict[str, str] | None = None) -> str:
+    names = {**ROLE_NAMES, **(agent_names or {})}
     lines = []
     for rnd in rounds:
         lines.append(f"--- Round {rnd['round_no']}: {rnd['label']} ---")
         for t in rnd["turns"]:
             claims = "; ".join(f"[{c['stance']}/{c['evidence']}] {c['text']}" for c in t.get("claims", []))
             lines.append(
-                f"{ROLE_NAMES.get(t['agent'], t['agent'])} (position: {t.get('position')}, "
+                f"{names.get(t['agent'], t['agent'])} (position: {t.get('position')}, "
                 f"confidence {t.get('confidence', 0.5):.2f}): {t['statement']} {claims}".strip()
             )
     return "\n".join(lines)
 
 
-def build_graph(rounds: list[dict]) -> dict:
+def build_graph(rounds: list[dict], selected_agents: list[str] | None = None) -> dict:
     """Derive an argument graph from structured turns (claims are deduplicated)."""
     nodes, edges, seen = [], [], {}
-    for slug in DEBATE_AGENTS:
-        nodes.append({"id": slug, "label": ROLE_NAMES[slug], "kind": "agent", "group": "neutral"})
+    agent_slugs = selected_agents or DEBATE_AGENTS
+    for slug in agent_slugs:
+        nodes.append({"id": slug, "label": ROLE_NAMES.get(slug, slug.replace("_", " ").title()), "kind": "agent", "group": "neutral"})
     for rnd in rounds:
         if rnd["phase"] == "final":
             continue
@@ -187,9 +195,37 @@ def run_council(
     backend,
     rounds: int = 2,
     progress_callback: Callable[[str], None] | None = None,
+    selected_agents: list[str] | None = None,
+    agent_specs: dict[str, dict] | None = None,
 ) -> dict:
     """Run a full live debate and return a debate dict in the demo.py format."""
     result_rounds: list[dict] = []
+    specs = agent_specs or {}
+    debate_agents = [
+        slug
+        for slug in (selected_agents or DEBATE_AGENTS)
+        if (slug in ROLE_NAMES or slug in specs) and slug != "jury"
+    ]
+    if not debate_agents:
+        raise ValueError("Select at least one council agent.")
+    default_model = getattr(backend, "model", None)
+
+    def _backend_for_agent(slug: str):
+        spec = specs.get(slug, {})
+        provider = str(spec.get("provider") or "ollama").lower()
+        model = spec.get("model")
+        if provider == "ollama":
+            if model and hasattr(backend, "model"):
+                backend.model = str(model)
+            elif default_model and hasattr(backend, "model"):
+                backend.model = str(default_model)
+            return backend
+        from .providers import create_backend
+        return create_backend(provider, str(model) if model else None)
+    agent_names = {
+        slug: (specs[slug].get("name") if slug in specs else ROLE_NAMES.get(slug, slug))
+        for slug in debate_agents
+    }
 
     def _notify(msg: str) -> None:
         if progress_callback:
@@ -198,35 +234,75 @@ def run_council(
     # Round 0: independent opening
     _notify("Running Round 0: independent opening analysis")
     opening = {"round_no": 0, "phase": "opening", "label": "Independent analysis", "turns": []}
-    for slug in DEBATE_AGENTS:
-        system, user = opening_prompt(slug, question, options, context)
-        turn = _call_turn(backend, system, user)
+    for slug in debate_agents:
+        spec = specs.get(slug, {})
+        agent_backend = _backend_for_agent(slug)
+        system, user = opening_prompt(
+            slug,
+            question,
+            options,
+            context,
+            role_name=spec.get("name"),
+            role_prompt=spec.get("role_prompt"),
+        )
+        turn = _call_turn(agent_backend, system, user)
         opening["turns"].append({"agent": slug, **turn.model_dump()})
+        _notify(
+            f"{agent_names.get(slug, slug)} — opening: "
+            f"{turn.position} (confidence {turn.confidence:.0%}). {turn.statement}"
+        )
     result_rounds.append(opening)
 
     # Debate rounds
     for r in range(1, rounds + 1):
         _notify(f"Running Round {r}: challenge and response")
-        transcript = _transcript(result_rounds)
+        transcript = _transcript(result_rounds, agent_names)
         rnd = {"round_no": r, "phase": "debate", "label": f"Challenge and response {r}", "turns": []}
-        for slug in DEBATE_AGENTS:
-            system, user = debate_prompt(slug, question, options, transcript)
-            turn = _call_turn(backend, system, user)
+        for slug in debate_agents:
+            spec = specs.get(slug, {})
+            agent_backend = _backend_for_agent(slug)
+            system, user = debate_prompt(
+                slug,
+                question,
+                options,
+                transcript,
+                role_name=spec.get("name"),
+                role_prompt=spec.get("role_prompt"),
+            )
+            turn = _call_turn(agent_backend, system, user)
             rnd["turns"].append({"agent": slug, **turn.model_dump()})
+            _notify(
+                f"{agent_names.get(slug, slug)} — round {r}: "
+                f"{turn.position} (confidence {turn.confidence:.0%}). {turn.statement}"
+            )
         result_rounds.append(rnd)
 
     # Final positions
     _notify("Collecting final positions")
-    transcript = _transcript(result_rounds)
+    transcript = _transcript(result_rounds, agent_names)
     final = {"round_no": rounds + 1, "phase": "final", "label": "Final positions", "turns": []}
-    for slug in DEBATE_AGENTS:
-        system, user = final_prompt(slug, question, options, transcript)
-        turn = _call_turn(backend, system, user)
+    for slug in debate_agents:
+        spec = specs.get(slug, {})
+        agent_backend = _backend_for_agent(slug)
+        system, user = final_prompt(
+            slug,
+            question,
+            options,
+            transcript,
+            role_name=spec.get("name"),
+            role_prompt=spec.get("role_prompt"),
+        )
+        turn = _call_turn(agent_backend, system, user)
         final["turns"].append({"agent": slug, **turn.model_dump()})
+        _notify(
+            f"{agent_names.get(slug, slug)} — final: "
+            f"{turn.position} (confidence {turn.confidence:.0%}). {turn.statement}"
+        )
     result_rounds.append(final)
 
     _notify("Synthesizing Jury report")
-    jury = _call_jury(backend, question, options, _transcript(result_rounds))
+    jury_backend = _backend_for_agent("jury")
+    jury = _call_jury(jury_backend, question, options, _transcript(result_rounds, agent_names))
 
     return {
         "question": question,
@@ -234,5 +310,5 @@ def run_council(
         "options": options,
         "rounds": result_rounds,
         "jury": jury.model_dump(),
-        "graph": build_graph(result_rounds),
+        "graph": build_graph(result_rounds, debate_agents),
     }

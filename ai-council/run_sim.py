@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the full AI Council simulation: demo debate, database, Evaluation Lab, charts, dashboard."""
+"""Build the Evaluation Lab data, database snapshot, charts, and dashboard."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import time
 from pathlib import Path
 
 from council import db
-from council.charts import plot_argument_graph, plot_eval_lab, plot_opinion
+from council.charts import plot_eval_lab
 from council.dashboard import build_dashboard
-from council.demo import AGENTS, DEMO
+from council.demo import AGENTS
 from council.eval_lab import N_ITEMS, N_RUNS, SEED, run_lab
 
 ROOT = Path(__file__).resolve().parent
@@ -32,40 +32,31 @@ def main() -> None:
             f"tokens={s['tokens']:,.0f}  time={s['seconds']:.0f}s"
         )
 
-    # 2. Database (demo debate + persisted Lab evaluations)
+    # 2. Update the Lab data without replacing saved user debates.
     db_path = DATA / "council.sqlite"
-    if db_path.exists():
-        db_path.unlink()
     conn = db.connect(db_path)
     try:
         db.init_db(conn)
-        debate_id = db.persist_demo_debate(
-            conn, DEMO, AGENTS, backend="simulation", simulated=True, model=None
-        )
+        db.ensure_default_agents(conn, AGENTS)
+        db.remove_seeded_demo_debates(conn)
         n_eval = db.persist_lab_evaluations(conn, lab, replace_existing=True)
         counts = db.table_counts(conn)
     finally:
         conn.close()
-    print(f"[2/4] debate_id={debate_id} & {n_eval} evaluation rows persisted: {counts}")
+    print(f"[2/4] {n_eval} evaluation rows persisted: {counts}")
 
-    # 3. Charts
-    images = {
-        "eval_lab": DATA / "eval_lab.png",
-        "opinion_evolution": DATA / "opinion_evolution.png",
-        "argument_graph": DATA / "argument_graph.png",
-    }
+    # 3. Evaluation Lab chart
+    images = {"eval_lab": DATA / "eval_lab.png"}
     plot_eval_lab(lab, str(images["eval_lab"]))
-    plot_opinion(DEMO, str(images["opinion_evolution"]))
-    plot_argument_graph(DEMO, str(images["argument_graph"]))
     print("[3/4] charts written to", DATA)
 
-    # 4. Results JSON + interactive dashboard
+    # 4. Results JSON + interactive dashboard, with no preloaded debate.
     lab_public = {k: v for k, v in lab.items() if k != "item_summary"}
     (DATA / "results.json").write_text(
-        json.dumps({"demo": DEMO, "lab": lab_public, "db_counts": counts}, indent=2),
+        json.dumps({"lab": lab_public, "db_counts": counts}, indent=2),
         encoding="utf-8",
     )
-    build_dashboard(DEMO, lab, counts, images, ROOT / "dashboard.html")
+    build_dashboard(lab, counts, images, ROOT / "dashboard.html")
     print(f"[4/4] dashboard.html written ({ROOT / 'dashboard.html'}) in {time.time() - t0:.1f}s")
 
 

@@ -1,10 +1,10 @@
 """Ollama client, health probe, and prompt templates for live council runs.
 
-On a machine with Ollama running (`ollama serve`, then `ollama pull qwen2.5:7b-instruct`):
+On a machine with Ollama running (`ollama serve`, then `ollama pull llama3.2:3b`):
 
     from council.llm import OllamaBackend, check_ollama_status
     print(check_ollama_status())
-    backend = OllamaBackend("qwen2.5:7b-instruct")
+    backend = OllamaBackend("llama3.2:3b")
     text = backend.generate(*opening_prompt("financial_analyst", question, options))
 """
 
@@ -18,7 +18,7 @@ import urllib.request
 from .demo import AGENTS
 
 DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
-DEFAULT_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b-instruct")
+DEFAULT_OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
 
 ROLE_PROMPTS = {slug: prompt for slug, _name, prompt in AGENTS}
 ROLE_NAMES = {slug: name for slug, name, _prompt in AGENTS}
@@ -27,7 +27,7 @@ SCHEMA_HINT = (
     'Return JSON only, with keys: "position" (one of the options, or "Undecided"), '
     '"confidence" (0 to 1), "statement" (2 to 4 sentences), '
     '"claims" (list of {"topic", "text", "stance": "supports"|"attacks", '
-    '"evidence": "assumption"|"verified"|"unsupported"}).'
+    '"evidence": "assumption"|"verified"|"partially_supported"|"unsupported"|"contradicted"}).'
 )
 
 
@@ -95,18 +95,36 @@ class OllamaBackend:
         return body["message"]["content"]
 
 
-def opening_prompt(agent: str, question: str, options: list[str], context: str = "") -> tuple[str, str]:
+def opening_prompt(
+    agent: str,
+    question: str,
+    options: list[str],
+    context: str = "",
+    role_name: str | None = None,
+    role_prompt: str | None = None,
+) -> tuple[str, str]:
+    name = role_name or ROLE_NAMES[agent]
+    prompt = role_prompt or ROLE_PROMPTS[agent]
     system = (
-        f"You are the {ROLE_NAMES[agent]} on a decision council. {ROLE_PROMPTS[agent]} "
+        f"You are the {name} on a decision council. {prompt} "
         f"Analyse independently before seeing other agents' views. {SCHEMA_HINT}"
     )
     user = f"Question: {question}\nOptions: {options}\nContext: {context or 'None provided.'}\nGive your independent analysis."
     return system, user
 
 
-def debate_prompt(agent: str, question: str, options: list[str], transcript: str) -> tuple[str, str]:
+def debate_prompt(
+    agent: str,
+    question: str,
+    options: list[str],
+    transcript: str,
+    role_name: str | None = None,
+    role_prompt: str | None = None,
+) -> tuple[str, str]:
+    name = role_name or ROLE_NAMES[agent]
+    prompt = role_prompt or ROLE_PROMPTS[agent]
     system = (
-        f"You are the {ROLE_NAMES[agent]} on a decision council. {ROLE_PROMPTS[agent]} "
+        f"You are the {name} on a decision council. {prompt} "
         f"Read the other agents' arguments. Challenge weak points where you disagree, concede where "
         f"you were wrong, and update your confidence. {SCHEMA_HINT}"
     )
@@ -114,9 +132,18 @@ def debate_prompt(agent: str, question: str, options: list[str], transcript: str
     return system, user
 
 
-def final_prompt(agent: str, question: str, options: list[str], transcript: str) -> tuple[str, str]:
+def final_prompt(
+    agent: str,
+    question: str,
+    options: list[str],
+    transcript: str,
+    role_name: str | None = None,
+    role_prompt: str | None = None,
+) -> tuple[str, str]:
+    name = role_name or ROLE_NAMES[agent]
+    prompt = role_prompt or ROLE_PROMPTS[agent]
     system = (
-        f"You are the {ROLE_NAMES[agent]} on a decision council. {ROLE_PROMPTS[agent]} "
+        f"You are the {name} on a decision council. {prompt} "
         f"After reading the full debate, restate your final position concisely and update your confidence. "
         f"{SCHEMA_HINT}"
     )

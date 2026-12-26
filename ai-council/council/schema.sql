@@ -11,7 +11,10 @@ CREATE TABLE IF NOT EXISTS agents (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     slug         TEXT UNIQUE NOT NULL,
     name         TEXT NOT NULL,
-    role_prompt  TEXT NOT NULL
+    role_prompt  TEXT NOT NULL,
+    provider     TEXT NOT NULL DEFAULT 'ollama',
+    model        TEXT,
+    active       INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS debates (
@@ -92,4 +95,14 @@ CREATE TABLE IF NOT EXISTS final_reports (
     recommendation TEXT NOT NULL,
     report_json    TEXT NOT NULL,
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         INTEGER REFERENCES users(id),
+    task            TEXT NOT NULL,
+    brief_json      TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'running',
+    result_json     TEXT,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
