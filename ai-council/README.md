@@ -44,7 +44,7 @@ Saved builder projects go under `generated_apps/session-<id>/version-<n>` and do
 
 ### Public deployment on Render
 
-The repository includes a `render.yaml` Blueprint. In Render, create a new Blueprint from `Soham4470/counsil`, then provide the prompted secrets in Render's environment settings:
+The repository-root `render.yaml` Blueprint sets `rootDir: ai-council` for this repository's layout. In Render, create a new Blueprint from `Soham4470/counsil`, then provide the prompted secrets in Render's environment settings:
 
 - `APP_ACCESS_PASSWORD`: a strong shared sign-in password (at least 16 characters); only share it with people you want to admit.
 - `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, and `XAI_API_KEY`: add only the providers you use. The server stores these as secrets; they are not sent to browsers.
