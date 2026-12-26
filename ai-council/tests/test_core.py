@@ -298,6 +298,50 @@ def test_api_health_and_index(client):
         assert "Advice from each agent" in r.text
         assert "Example debate" not in r.text
         assert "No debates yet" in r.text
+        assert "OpenAI API keys" in r.text
+        assert "Google AI Studio API keys" in r.text
+        assert "Anthropic API keys" in r.text
+        assert "xAI API keys" in r.text
+        assert "auth-form" in r.text
+
+
+def test_shared_access_login_and_daily_model_call_limit(client, monkeypatch):
+    import app as app_module
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("APP_ACCESS_PASSWORD", "a-long-shared-access-password")
+    monkeypatch.setenv("APP_SESSION_SECRET", "s" * 40)
+    monkeypatch.setenv("APP_DAILY_MODEL_CALL_LIMIT", "1")
+
+    assert client.get("/api/auth/status").json() == {
+        "required": True,
+        "authenticated": False,
+    }
+    assert client.get("/api/agents").status_code == 401
+    assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+
+    login = client.post(
+        "/api/auth/login",
+        json={"password": "a-long-shared-access-password"},
+    )
+    assert login.status_code == 200
+    assert "HttpOnly" in login.headers["set-cookie"]
+    assert "Secure" in login.headers["set-cookie"]
+    assert client.get("https://testserver/api/agents").status_code == 200
+
+    class MockBackend:
+        provider = "ollama"
+        model = "test-model"
+
+        def generate(self, _system, _user, json_mode=True):
+            return "{}"
+
+    backend = app_module._BudgetedBackend(MockBackend())
+    assert backend.generate("system", "user") == "{}"
+    with pytest.raises(HTTPException) as err:
+        backend.generate("system", "user")
+    assert err.value.status_code == 429
 
 
 def test_api_debate_lifecycle(client, monkeypatch):
@@ -426,7 +470,7 @@ def test_api_app_builder_combines_advice_and_surfaces_agent_errors(client, monke
         lambda *args, **kwargs: {"available": True},
     )
 
-    def mock_generate(_self, system, _user):
+    def mock_generate(_self, system, _user, json_mode=True):
         if "Jury / Chief Software Architect" in system:
             return json.dumps({
                 "summary": "A simple starter app.",

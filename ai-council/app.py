@@ -20,15 +20,22 @@ Endpoints
 
 from __future__ import annotations
 
+import base64
 import json
+import hashlib
+import hmac
+import os
 import re
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -41,7 +48,7 @@ from council import db
 from council.demo import AGENTS
 from council.eval_lab import SHARED_BIAS_RHO, run_lab
 from council.llm import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, check_ollama_status
-from council.providers import create_backend, provider_status
+from council.providers import ModelBackend, create_backend, provider_status
 
 DATA = ROOT / "data"
 DB_PATH = DATA / "council.sqlite"
@@ -52,6 +59,10 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
+_SESSION_COOKIE = "ai_council_session"
+_SESSION_TTL_SECONDS = 12 * 60 * 60
+_LOGIN_ATTEMPTS: dict[str, tuple[float, int]] = {}
+_LOGIN_ATTEMPTS_LOCK = threading.Lock()
 
 
 def _ensure_db() -> None:
@@ -63,6 +74,117 @@ def _ensure_db() -> None:
         db.remove_seeded_demo_debates(conn)
     finally:
         conn.close()
+
+
+def _access_control_enabled() -> bool:
+    return bool(os.environ.get("APP_ACCESS_PASSWORD"))
+
+
+def _session_token() -> str | None:
+    secret = os.environ.get("APP_SESSION_SECRET")
+    if not secret:
+        return None
+    expires = str(int(time.time()) + _SESSION_TTL_SECONDS)
+    payload = base64.urlsafe_b64encode(expires.encode("ascii")).decode("ascii").rstrip("=")
+    signature = hmac.new(secret.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{signature}"
+
+
+def _valid_session(token: str | None) -> bool:
+    secret = os.environ.get("APP_SESSION_SECRET")
+    if not token or not secret:
+        return False
+    try:
+        payload, signature = token.split(".", 1)
+        expected = hmac.new(
+            secret.encode("utf-8"), payload.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            return False
+        expires = int(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return expires > int(time.time())
+
+
+def _daily_model_call_limit() -> int:
+    try:
+        limit = int(os.environ.get("APP_DAILY_MODEL_CALL_LIMIT", "50"))
+    except ValueError as exc:
+        raise RuntimeError("APP_DAILY_MODEL_CALL_LIMIT must be a positive integer.") from exc
+    if limit < 1:
+        raise RuntimeError("APP_DAILY_MODEL_CALL_LIMIT must be a positive integer.")
+    return limit
+
+
+def _reserve_model_call() -> None:
+    if not _access_control_enabled():
+        return
+    limit = _daily_model_call_limit()
+    usage_day = datetime.now(timezone.utc).date().isoformat()
+    conn = db.connect(DB_PATH)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT calls FROM model_usage WHERE usage_day=?",
+            (usage_day,),
+        ).fetchone()
+        calls = int(row["calls"]) if row else 0
+        if calls >= limit:
+            conn.rollback()
+            raise HTTPException(
+                429,
+                f"Daily AI model-call limit reached ({limit}). Try again after UTC midnight.",
+            )
+        conn.execute(
+            "INSERT INTO model_usage (usage_day, calls) VALUES (?, 1) "
+            "ON CONFLICT(usage_day) DO UPDATE SET calls=excluded.calls",
+            (usage_day,),
+        ) if row is None else conn.execute(
+            "UPDATE model_usage SET calls=? WHERE usage_day=?",
+            (calls + 1, usage_day),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class _BudgetedBackend(ModelBackend):
+    def __init__(self, backend: ModelBackend):
+        self._backend = backend
+
+    @property
+    def model(self) -> str:
+        return self._backend.model
+
+    @model.setter
+    def model(self, value: str) -> None:
+        self._backend.model = value
+
+    @property
+    def provider(self) -> str:
+        return self._backend.provider
+
+    def generate(self, system: str, user: str, json_mode: bool = True) -> str:
+        _reserve_model_call()
+        return self._backend.generate(system, user, json_mode=json_mode)
+
+
+def _create_budgeted_backend(
+    provider: str,
+    model: str | None = None,
+    *,
+    ollama_url: str | None = None,
+    ollama_model: str | None = None,
+) -> _BudgetedBackend:
+    return _BudgetedBackend(
+        create_backend(
+            provider,
+            model,
+            ollama_url=ollama_url,
+            ollama_model=ollama_model,
+        )
+    )
 
 
 def _load_lab() -> dict:
@@ -165,6 +287,14 @@ def _parse_model_json(raw: str) -> dict:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if os.environ.get("APP_ENV", "").lower() == "production":
+        access_password = os.environ.get("APP_ACCESS_PASSWORD", "")
+        session_secret = os.environ.get("APP_SESSION_SECRET", "")
+        if len(access_password) < 16:
+            raise RuntimeError("Production requires APP_ACCESS_PASSWORD with at least 16 characters.")
+        if len(session_secret) < 32:
+            raise RuntimeError("Production requires APP_SESSION_SECRET with at least 32 characters.")
+        _daily_model_call_limit()
     _ensure_db()
     yield
 
@@ -183,6 +313,23 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def require_shared_access(request: Request, call_next):
+    public_paths = {"/", "/api/health", "/api/auth/status", "/api/auth/login"}
+    if (
+        not _access_control_enabled()
+        or request.url.path in public_paths
+        or request.method == "OPTIONS"
+        or _valid_session(request.cookies.get(_SESSION_COOKIE))
+    ):
+        return await call_next(request)
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "Sign in with the AI Council access password to continue."},
+    )
+
 
 if DATA.exists():
     app.mount("/data", StaticFiles(directory=str(DATA)), name="data")
@@ -230,6 +377,56 @@ class LabRequest(BaseModel):
     seed: int = Field(20261224, ge=0, le=2_147_483_647)
     shared_bias_rho: float = Field(SHARED_BIAS_RHO, ge=0.0, le=0.8)
     persist: bool = False
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=500)
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    required = _access_control_enabled()
+    return {
+        "required": required,
+        "authenticated": not required or _valid_session(request.cookies.get(_SESSION_COOKIE)),
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(req: LoginRequest, request: Request, response: Response):
+    expected = os.environ.get("APP_ACCESS_PASSWORD")
+    if not expected:
+        return {"authenticated": True}
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _LOGIN_ATTEMPTS_LOCK:
+        start, failures = _LOGIN_ATTEMPTS.get(client_ip, (now, 0))
+        if now - start >= 60:
+            start, failures = now, 0
+        if failures >= 10:
+            raise HTTPException(429, "Too many sign-in attempts. Wait one minute and try again.")
+
+    if not hmac.compare_digest(req.password, expected):
+        with _LOGIN_ATTEMPTS_LOCK:
+            _LOGIN_ATTEMPTS[client_ip] = (start, failures + 1)
+        raise HTTPException(401, "Incorrect access password.")
+
+    with _LOGIN_ATTEMPTS_LOCK:
+        _LOGIN_ATTEMPTS.pop(client_ip, None)
+    token = _session_token()
+    if token is None:
+        raise HTTPException(503, "The server session secret is not configured.")
+    response.set_cookie(
+        _SESSION_COOKIE,
+        token,
+        max_age=_SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=os.environ.get("APP_ENV", "").lower() == "production",
+        samesite="strict",
+        path="/",
+    )
+    return {"authenticated": True}
 
 
 @app.get("/", include_in_schema=False)
@@ -322,7 +519,7 @@ def _run_agent_builder_turn(
             "Only include files that should be created or changed. Return full contents for each."
         )
         try:
-            backend = create_backend(
+            backend = _create_budgeted_backend(
                 str(agent.get("provider") or "ollama"),
                 agent.get("model"),
             )
@@ -355,7 +552,7 @@ def _run_agent_builder_turn(
         f"Agent proposals: {json.dumps(contributions, ensure_ascii=False)}"
     )
     try:
-        jury_backend = create_backend(
+        jury_backend = _create_budgeted_backend(
             str(jury.get("provider") or "ollama"),
             jury.get("model"),
         )
@@ -705,7 +902,11 @@ def create_debate(req: DebateRequest):
         if len(clean_options) < 2:
             raise HTTPException(422, "Provide at least two non-empty options.")
 
-        backend = create_backend("ollama", req.model, ollama_url=req.ollama_url)
+        backend = _create_budgeted_backend(
+            "ollama",
+            req.model,
+            ollama_url=req.ollama_url,
+        )
         run_id = req.run_id or uuid.uuid4().hex
         RUN_STATUS[run_id] = {
             "run_id": run_id,
@@ -779,6 +980,7 @@ def create_debate(req: DebateRequest):
                 progress_callback=progress,
                 selected_agents=selected or None,
                 agent_specs=agent_specs,
+                backend_factory=_create_budgeted_backend,
             )
         except HTTPException as exc:
             failed_log = list(RUN_STATUS[run_id].get("log", []))

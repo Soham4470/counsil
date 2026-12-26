@@ -106,3 +106,8 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     result_json     TEXT,
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS model_usage (
+    usage_day TEXT PRIMARY KEY,
+    calls     INTEGER NOT NULL CHECK (calls >= 0)
+);

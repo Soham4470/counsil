@@ -833,6 +833,27 @@ ul.clean-list li { margin-bottom: 7px; }
 .toast.error { border-left-color: #F87171; }
 .toast.warn { border-left-color: #FBBF24; }
 
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.72);
+}
+.auth-card {
+  width: min(100%, 420px);
+  padding: 24px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+.auth-card h2 { margin: 0 0 6px; }
+.auth-card p { margin: 0 0 16px; color: var(--muted); }
+.auth-card input { width: 100%; margin: 6px 0 12px; }
+.auth-error { min-height: 22px; color: var(--red); }
+
 .spinner {
   width: 14px;
   height: 14px;
@@ -959,6 +980,14 @@ JS = r"""
     setTimeout(() => el.remove(), 4200);
   }
 
+  function setAuthGate(visible, message = '') {
+    const gate = document.getElementById('auth-gate');
+    if (!gate) return;
+    gate.hidden = !visible;
+    document.getElementById('auth-error').textContent = message;
+    if (visible) document.getElementById('auth-password').focus();
+  }
+
   async function apiFetch(url, opts = {}) {
     const res = await fetch(url, {
       headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
@@ -970,7 +999,10 @@ JS = r"""
         const body = await res.json();
         detail = body.detail || detail;
       } catch (_) {}
-      throw new Error(detail);
+      if (res.status === 401) setAuthGate(true, detail);
+      const error = new Error(detail);
+      error.status = res.status;
+      throw error;
     }
     const ct = res.headers.get('content-type') || '';
     return ct.includes('application/json') ? res.json() : res.text();
@@ -2006,6 +2038,15 @@ JS = r"""
   async function refreshAll() {
     if (!IS_HTTP) { renderAll(); return; }
     try {
+      const auth = await apiFetch('/api/auth/status');
+      if (auth.required && !auth.authenticated) {
+        state.health = await apiFetch('/api/health');
+        state.apiConnected = true;
+        setAuthGate(true);
+        renderAll();
+        return;
+      }
+      setAuthGate(false);
       const health = await apiFetch('/api/health');
       state.apiConnected = true;
       state.health = health;
@@ -2740,6 +2781,26 @@ JS = r"""
   document.getElementById('modal-cancel').addEventListener('click', closeModal);
   document.getElementById('modal-backdrop').addEventListener('click', (e) => { if (e.target.id === 'modal-backdrop') closeModal(); });
   document.getElementById('modal-submit').addEventListener('click', submitModal);
+  document.getElementById('auth-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const password = document.getElementById('auth-password');
+    const submit = document.getElementById('auth-submit');
+    submit.disabled = true;
+    try {
+      await apiFetch('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ password: password.value }),
+      });
+      password.value = '';
+      setAuthGate(false);
+      await refreshAll();
+    } catch (err) {
+      setAuthGate(true, err.message);
+      password.select();
+    } finally {
+      submit.disabled = false;
+    }
+  });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
   document.getElementById('footer-ts').textContent = 'Snapshot ' + new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 
@@ -2864,12 +2925,17 @@ def build_dashboard(lab: dict, counts: dict, image_paths: dict, out_path: str | 
       </div>
     </div>
     <div class="card" style="margin-top:16px">
-      <h3>Connect AI providers</h3>
-      <p>Copy <code>.env.example</code> to <code>.env</code>, replace the placeholders with your provider keys, and restart the server. The app reads keys locally; do not paste them into the app or share them in chat. You can connect OpenAI, Google Gemini, Anthropic, xAI, and/or Ollama.</p>
-      <pre>ollama serve
-ollama pull llama3.2:3b
-python -m uvicorn app:app --host 0.0.0.0 --port 8000</pre>
-      <p class="muted" style="margin:8px 0 0">The AI-ready indicator shows when at least one provider is available. Interactive API docs are available at <a href="/docs" target="_blank" rel="noopener"><code>/docs</code></a>.</p>
+      <h3>Use hosted AI providers</h3>
+      <p>For a public Render app, add each provider key under your Render service's Environment settings. Never put real keys in GitHub, this page, or a browser. Create keys in the official provider consoles:</p>
+      <ul class="clean-list">
+        <li><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">OpenAI API keys</a></li>
+        <li><a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio API keys</a></li>
+        <li><a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer">Anthropic API keys</a></li>
+        <li><a href="https://console.x.ai/" target="_blank" rel="noopener noreferrer">xAI API keys</a></li>
+      </ul>
+      <p>In Render, add the keys you created as <code>OPENAI_API_KEY</code>, <code>GOOGLE_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, and <code>XAI_API_KEY</code>. Then use <b>Auto — use all connected AIs</b>: the selected agents share work across the configured providers and the Jury combines their advice into the final result. Each provider bills its own account.</p>
+      <p><a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">Open Render Dashboard</a> · <a href="https://render.com/docs/free" target="_blank" rel="noopener noreferrer">Render free-tier limits</a></p>
+      <p class="muted" style="margin:8px 0 0">Ollama with <code>http://localhost:11434</code> is only for local development; a public server cannot reach Ollama on your computer. Set provider spending limits too. Interactive API docs are available at <a href="/docs" target="_blank" rel="noopener"><code>/docs</code></a>.</p>
     </div>
   </section>
 </main>
@@ -2891,6 +2957,17 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8000</pre>
 </div>
 
 <div class="toast-stack" id="toast-stack"></div>
+
+<div class="auth-gate" id="auth-gate" hidden>
+  <form class="auth-card" id="auth-form">
+    <h2>Sign in to AI Council</h2>
+    <p>Enter the shared access password to use the AI team.</p>
+    <label for="auth-password">Access password</label>
+    <input id="auth-password" type="password" autocomplete="current-password" required>
+    <div class="auth-error" id="auth-error" role="alert"></div>
+    <button class="btn btn-primary btn-wide" id="auth-submit" type="submit">Sign in</button>
+  </form>
+</div>
 
 <footer>
   <span>AI Council · Explainable Multi-Agent Decision Intelligence Platform</span>

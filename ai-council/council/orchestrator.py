@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .demo import AGENTS
 from .llm import debate_prompt, final_prompt, jury_prompt, opening_prompt
+from .providers import ModelBackend, create_backend
 
 DEBATE_AGENTS = [a[0] for a in AGENTS if a[0] != "jury"]
 ROLE_NAMES = {slug: name for slug, name, _ in AGENTS}
@@ -197,6 +198,7 @@ def run_council(
     progress_callback: Callable[[str], None] | None = None,
     selected_agents: list[str] | None = None,
     agent_specs: dict[str, dict] | None = None,
+    backend_factory: Callable[[str, str | None], ModelBackend] | None = None,
 ) -> dict:
     """Run a full live debate and return a debate dict in the demo.py format."""
     result_rounds: list[dict] = []
@@ -220,8 +222,9 @@ def run_council(
             elif default_model and hasattr(backend, "model"):
                 backend.model = str(default_model)
             return backend
-        from .providers import create_backend
-        return create_backend(provider, str(model) if model else None)
+        if backend_factory is None:
+            return create_backend(provider, str(model) if model else None)
+        return backend_factory(provider, str(model) if model else None)
     agent_names = {
         slug: (specs[slug].get("name") if slug in specs else ROLE_NAMES.get(slug, slug))
         for slug in debate_agents
